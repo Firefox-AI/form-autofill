@@ -137,13 +137,42 @@ def main():
   # engine pools/projects/assembles the concat first). Only if torch.onnx works.
   head = _Head(model.fusion, model.act, model.classifier).eval()
   dummy = torch.zeros(1, model.fusion.in_features)
+  head_onnx = os.path.join(head_dir, "head.onnx")
   try:
     torch.onnx.export(
-        head, dummy, os.path.join(head_dir, "head.onnx"),
+        head, dummy, head_onnx,
         input_names=["fused"], output_names=["logits"],
         dynamic_axes={"fused": {0: "batch"}, "logits": {0: "batch"}},
         opset_version=17)
-    print(f"wrote head.onnx -> {head_dir}")
+    # Two post-export fixes, both REQUIRED for a shippable head:
+    #
+    # 1) SINGLE FILE. The exporter may emit external-data format (head.onnx +
+    #    head.onnx.data). Every release ships one self-contained onnx/model.onnx,
+    #    and Firefox's model hub fetches a single file, so inline the weights.
+    # 2) STRIP INITIALIZERS FROM value_info. The exporter also lists the
+    #    initializers (fusion.weight, classifier.weight, the gelu constants) in
+    #    graph.value_info, where only intermediate values belong. Inference is
+    #    unaffected, but any pass that rewrites a weight hits a contradiction:
+    #    quantizing the transB=1 Gemm fails with
+    #      InferenceError: Inferred shape and existing shape differ in
+    #      dimension 0: (1920) vs (384)
+    #    so the head could not be quantized until these were removed.
+    import onnx
+    m = onnx.load(head_onnx)
+    init_names = {i.name for i in m.graph.initializer}
+    keep = [v for v in m.graph.value_info if v.name not in init_names]
+    dropped = len(m.graph.value_info) - len(keep)
+    del m.graph.value_info[:]
+    m.graph.value_info.extend(keep)
+    onnx.checker.check_model(m)
+    onnx.save_model(m, head_onnx, save_as_external_data=False)
+    for stray in (head_onnx + ".data", os.path.join(head_dir, "head.onnx_data")):
+      if os.path.exists(stray):
+        os.remove(stray)
+        print(f"  inlined external data, removed {os.path.basename(stray)}")
+    print(f"wrote head.onnx -> {head_dir} "
+          f"(single file, {os.path.getsize(head_onnx)/1e6:.2f}MB, "
+          f"dropped {dropped} stale value_info entries)")
   except Exception as exc:  # onnx/onnxscript may be absent in this venv
     print(f"(skipped head.onnx: {type(exc).__name__}: {exc}) -- "
           f"the head is 2 Linears + GELU; apply head.safetensors directly.")

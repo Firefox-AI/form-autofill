@@ -203,6 +203,37 @@ class AutofillFlow(FlowSpec):
         default=False,
         type=bool,
     )
+    num_folds = Parameter(
+        "num_folds",
+        help="K-fold cross-validation. >0 means no separate validation file: the "
+             "training pool is split into K form-grouped folds; this run trains on "
+             "all but --fold_index and validates on it. Test set untouched. Run "
+             "fold_index 0..K-1 for out-of-fold predictions (oof_outliers.py).",
+        default=0,
+        type=int,
+    )
+    fold_index = Parameter(
+        "fold_index", help="Which fold (0..num_folds-1) is held out for validation.",
+        default=0, type=int,
+    )
+    fold_seed = Parameter(
+        "fold_seed", help="Seed for the deterministic form->fold assignment.",
+        default=20261106, type=int,
+    )
+    train_fraction = Parameter(
+        "train_fraction",
+        help="Learning-curve subsample: keep this fraction (0-1] of the TRAIN "
+             "split, grouped by form. Validation fold and test stay full, so "
+             "100/75/50/25%% runs share the same held-out eval. 1.0 = no-op.",
+        default=1.0, type=float,
+    )
+    group_by_domain = Parameter(
+        "group_by_domain",
+        help="Group folds + the %% subsample BY DOMAIN for forms with a known "
+             "domain (de_domain_map.json), else by form. Removes same-domain "
+             "near-duplicate leakage from the German validation fold.",
+        default=False, type=bool,
+    )
     context_format = Parameter(
         "context_format",
         help="How prev/next-field context is encoded at load time: 'bb' keeps the "
@@ -241,6 +272,22 @@ class AutofillFlow(FlowSpec):
         default=0.0,
         type=float,
     )
+    gen_cc_to_real_ratio = Parameter(
+        "gen_cc_to_real_ratio",
+        help="Cap GEN_* forms that contain a cc-* field at this ratio of real rows "
+             "(<=0 keeps all). Lets you protect credit-card synthetic while "
+             "gen_to_real_ratio cuts the mostly-non-cc rest of GEN.",
+        default=0.0,
+        type=float,
+    )
+    subsample_validation = Parameter(
+        "subsample_validation",
+        help="Apply the gen/cc subsampling ratios to the VALIDATION set too (not "
+             "just training), so validation reflects the reduced-synthetic mix and "
+             "is a better real-site proxy. Testing is GEN-free, so unaffected.",
+        default=False,
+        type=bool,
+    )
     eval_dataset = Parameter(
         "eval_dataset",
         help="Base name of the dataset to evaluate against (e.g. 'testing' or 'together').",
@@ -277,12 +324,36 @@ class AutofillFlow(FlowSpec):
         default=0,
         type=int,
     )
+    keep_top_layers = Parameter(
+        "keep_top_layers",
+        help="With encoder_layers>0, force-retain the top N layers and evenly-space "
+             "the rest over the lower layers (triple path). 0 = pure evenly-spaced. "
+             "E.g. encoder_layers=5 keep_top_layers=2 -> [0,4,9,10,11] (keeps top two).",
+        default=0,
+        type=int,
+    )
+    encoder_layer_ids = Parameter(
+        "encoder_layer_ids",
+        help="Explicit comma-separated base-layer indices to keep (e.g. '0,1,4,7,11'), "
+             "overriding encoder_layers/keep_top_layers (triple path). Empty = off.",
+        default="",
+        type=str,
+    )
     head_interactions = Parameter(
         "head_interactions",
         help="Triple head only: also feed neighbor difference features "
              "(cur-prev, cur-next) to the fusion (5 sections instead of 3). "
              "Adds an explicit 'how does this field differ from its neighbors' "
              "signal. Default off.",
+        default=False,
+        type=bool,
+    )
+    hint_embed = Parameter(
+        "hint_embed",
+        help="Triple head only: concatenate per-section regex-hint one-hots "
+             "(current/previous/next) to the fused vector just before the "
+             "classifier, reading the hint from the '**hint<class>' token in a "
+             "-relabelhint dataset and stripping it from the text. Default off.",
         default=False,
         type=bool,
     )
@@ -293,6 +364,51 @@ class AutofillFlow(FlowSpec):
              "bottleneck; smaller cached per-field vectors at serving). 0 = off.",
         default=0,
         type=int,
+    )
+    window_size = Parameter(
+        "window_size",
+        help="Attention head only (context_format='attention'): number of "
+             "neighbor fields per side in the window. Must be <= the window the "
+             "data was exported at; smaller values drop farther neighbors.",
+        default=3,
+        type=int,
+    )
+    num_heads = Parameter(
+        "num_heads",
+        help="Attention head only: number of attention heads (1 = single-head). "
+             "hidden size must be divisible by this.",
+        default=1,
+        type=int,
+    )
+    pos_encoding = Parameter(
+        "pos_encoding",
+        help="Attention head only: positional encoding over the window -- "
+             "'learned' (absolute per-slot embedding), 'rope' (rotary, relative "
+             "offset), or 'none'.",
+        default="learned",
+    )
+    window_fusion = Parameter(
+        "window_fusion",
+        help="context_format='attention' only: 'attention' (learned attention "
+             "over the window) or 'concat' (the triple add/subtract MLP "
+             "generalized to +-window_size; uses head_interactions/head_proj_dim).",
+        default="attention",
+    )
+    head_full_current = Parameter(
+        "head_full_current",
+        help="Attention head with a bottleneck (head_proj_dim>0): keep the "
+             "current field at full hidden width into the fusion; only the "
+             "neighbor attention is bottlenecked. No effect without head_proj_dim.",
+        default=False,
+        type=bool,
+    )
+    head_concat_current = Parameter(
+        "head_concat_current",
+        help="Attention head: if False, classify from the attention context "
+             "only (the current field still participates as a key/value via "
+             "self-attention); no explicit concat of the current embedding.",
+        default=True,
+        type=bool,
     )
     train_batch_size = Parameter(
         "train_batch_size",
@@ -352,6 +468,15 @@ class AutofillFlow(FlowSpec):
         type=float,
     )
 
+    strip_type_marker = Parameter(
+        "strip_type_marker",
+        help="Strip the '**'<type> marker from context text (train/val/test) so a "
+             "retrained model matches Firefox inference, which drops the '**' "
+             "(keeping only the type word). See dotraining.strip_type_marker.",
+        default=False,
+        type=bool,
+    )
+
 
     def _config(self):
         cfg = Config(
@@ -361,14 +486,30 @@ class AutofillFlow(FlowSpec):
             modelSuffix=self.model_suffix,
             trainFile=self.train_file,
             englishOnly=self.english_only,
+            numFolds=self.num_folds,
+            foldIndex=self.fold_index,
+            foldSeed=self.fold_seed,
+            trainFraction=self.train_fraction,
+            groupByDomain=self.group_by_domain,
             contextFormat=self.context_format,
             pooling=self.pooling,
             encoderLayers=self.encoder_layers,
+            keepTopLayers=self.keep_top_layers,
+            encoderLayerIds=self.encoder_layer_ids,
             headLearningRate=self.head_learning_rate,
             headInteractions=self.head_interactions,
             headProjDim=self.head_proj_dim,
+            hintEmbed=self.hint_embed,
+            windowSize=self.window_size,
+            numHeads=self.num_heads,
+            posEncoding=self.pos_encoding,
+            windowFusion=self.window_fusion,
+            headFullCurrent=self.head_full_current,
+            headConcatCurrent=self.head_concat_current,
             genToRealRatio=self.gen_to_real_ratio,
             ccToRealRatio=self.cc_to_real_ratio,
+            genCcToRealRatio=self.gen_cc_to_real_ratio,
+            subsampleValidation=self.subsample_validation,
             learningRate=self.learning_rate,
             trainBatchSize=self.train_batch_size,
             evalBatchSize=self.eval_batch_size,
@@ -378,7 +519,8 @@ class AutofillFlow(FlowSpec):
             loraR=self.lora_r,
             loraAlpha=self.lora_alpha,
             loraDropout=self.lora_dropout,
-            closeLabelEps=self.close_label_eps
+            closeLabelEps=self.close_label_eps,
+            stripTypeMarker=self.strip_type_marker,
         )
         if self.wandb_project:
             # One W&B run per Metaflow run, shared across the train and eval
