@@ -72,3 +72,16 @@ data_tools/*.ffgen.txt
 /oof_predictions.csv
 /oof_suspects.csv
 /datasets/v4_*/
+
+# ---- all raw/derived data lives here and is NEVER committed ----
+# system of record is the private HF dataset Mozilla/form-autofill-corpus
+# (pull shards with corpus.fetch); raw HTML + mining trees + run outputs here.
+/local-data/
+/data/training/
+/data/testing/
+/data/common_crawl/
+/data/generated/
+/data/non_address/
+/data/common_crawl_2026_manifest.jsonl
+/processed_datasets/
+/data_tools/data/

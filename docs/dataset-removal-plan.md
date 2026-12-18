@@ -1,5 +1,17 @@
 # Getting the datasets out of the git repo
 
+> **STATUS: executed 2026-12-17.** History rewritten with `git filter-repo`
+> (two passes), `.git` 151 MB -> 1.1 MB, secret scan over every blob on every
+> ref now returns zero. Raw data lives in the gitignored `local-data/`.
+> Backup mirror of the pre-rewrite repo:
+> `~/Documents/GitHub/form-autofill-BACKUP-20261217-175240.git`.
+>
+> Note the original survey MISSED three trees that only existed in history and
+> not at HEAD: `processed_datasets/` (95.8 MB), `data_tools/data/labeled_2026/`
+> (2,413 scraped HTML files) and the `data_tools/*.html` reports, which held
+> 169 of the 170 remaining secret hits after the first pass. A HEAD-only
+> inventory is not sufficient when the goal is purging history.
+
 Goal: the repo holds **code, recipes and provenance**; the data lives in a
 gitignored directory locally and in the private HF dataset
 `Mozilla/form-autofill-corpus` canonically.
