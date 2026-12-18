@@ -1,0 +1,21 @@
+# The recipe behind training-world-ja2.txt, the v1.0.0 corpus.
+#
+# NOTE: cap_per_language drops WHOLE FORMS to get under the ceiling. This is why
+# the synthetic pool shrank between v0.3.4 and v1.0.0 -- English, German and
+# Polish all hit the cap once the mined pools arrived, and synthetic forms in
+# those languages were evicted to make room for real ones. It is a capacity
+# limit, not a judgement about synthetic data.
+name: world-ja2
+# Exactly the pools v1.0.0 drew from. Verified against training-world-ja2.txt:
+# mined_en (a real 5,475-form shard), non_address (379) and the two phantom
+# pools mined_fr / legacy (no shard at all -- select used to ignore them
+# silently) each contribute ZERO forms to v1.0.0 and are deliberately absent.
+pools: [generated, commoncrawl, mined_de, mined_pl, mined_ja, qa]
+cap_per_language: 20000
+seed: 20261204
+exclude_forms_in: []
+label_mode: adjusted      # `raw` would train the ungrouped 66-class taxonomy
+materialize:
+  hint: true
+  phonetic_detect: true   # required for mined_ja; see data/provenance.yaml
+  phonetic_other: true

@@ -1,0 +1,208 @@
+# Provenance for every pool in the canonical corpus.
+#
+# One block per RUN, not per file: a pool can be the union of several mining and
+# labelling runs. `run_id` values are referenced by `mined_run_id` /
+# `label_run_id` on each record in corpus/data/*.parquet.
+#
+# The executable record of how a pool was produced is its pipeline script; this
+# file is the queryable index over those scripts, plus the facts that live
+# nowhere in code (cost, crawl id, measured yields, known label gaps).
+
+runs:
+
+  - run_id: mined_de_2026_11
+    pool: mined_de
+    language: de
+    mined:
+      script: data_tools/run_polish_pipeline.sh   # German recipe; PL script generalised it
+      method: CommonCrawl columnar index, two pools (field-level address gate + keyword gate)
+      notes: >
+        The address pool is what teaches address structure (measured ~83% address
+        density); the general pool supplies realistic negatives and messy forms
+        (~8%). Mining only the general pool wastes most of the budget.
+      artifacts_local:
+        - data/cc_german_2026/german_forms.csv
+        - data/cc_german_2026/german_address_forms.csv
+      published: false            # raw mining CSVs are deliberately not published
+    labeled:
+      script: data_tools/llm_label_forms.py
+      model: gpt-5.6-terra
+      forms: 6033
+      fields: 37804
+      cost_usd: 11.51
+      known_gaps: >
+        Never emits phonetic-*; furigana-style readings are mapped onto
+        name/given-name/family-name.
+    verification:
+      method: hand-check against LLM labels
+      result: 97% agreement (40 forms / 250 fields); disagreements were known
+        synonym / skip-boundary cases.
+    used_by: [v0.3.5, v1.0.0]
+
+  - run_id: mined_pl_2026_12
+    pool: mined_pl
+    language: pl
+    mined:
+      script: data_tools/run_polish_pipeline.sh
+      method: CommonCrawl columnar index, two pools (field-level address gate + keyword gate)
+      notes: >
+        Shuffle before the per-domain cap is load-bearing: index rows arrive
+        clustered by domain (one domain had 1546 consecutive rows), so the
+        measured keep rate is 2.5% unshuffled vs 23.75% shuffled -- a 10x
+        difference. The index path is used rather than WARC scanning because
+        Polish is ~1.3% of CommonCrawl: brute-force scanning a 900MB WARC yields
+        ~18 Polish forms, ~1 with an address field.
+      artifacts_local:
+        - data/cc_polish_2026/polish_forms.csv
+        - data/cc_polish_2026/polish_address_forms.csv
+      published: false
+    labeled:
+      script: data_tools/llm_label_forms.py
+      model: gpt-5.6-terra
+      forms: 6254
+      fields: 39080
+      cost_usd: 11.62
+      known_gaps: never emits phonetic-*
+    used_by: [v1.0.0]
+
+  - run_id: mined_ja_2026_12
+    pool: mined_ja
+    language: ja
+    mined:
+      script: data_tools/run_japanese_pipeline.sh
+      crawl: CC-MAIN-2026-34
+      method: CommonCrawl columnar index, general + address gates
+      notes: >
+        Japanese was a genuine blind spot: before this run all 128 Japanese
+        training forms were synthetic GEN_ja-JP_* from 27 templates, only ~250
+        distinct Japanese strings, and 49% of the Japanese vocabulary in the test
+        set never appeared in training. Gate gotcha: katakana アドレス means
+        email/URL, not postal address -- only kanji 住所 counts
+        (data_tools/japanese_gates.py DECOY).
+      artifacts_local:
+        - data/cc_japanese_2026/japanese_forms.csv
+        - data/cc_japanese_2026/japanese_address_forms.csv
+      published: false
+    labeled:
+      script: data_tools/llm_label_forms.py
+      model: gpt-5.6-terra
+      forms: 755
+      cost_usd: 2.16
+      known_gaps: >
+        Never emits phonetic-*: measured 316 of 332 furigana fields were labelled
+        name/given-name/family-name. Materialisation must run with
+        --phonetic-detect --phonetic-other, which forces those to `other`;
+        Firefox has no storage slot for a name reading, so training them as name
+        fields makes it fill kanji into a kana box -- a wrong fill, not a missed
+        one. The raw terra label is preserved in label_raw so the decision is
+        reversible if Firefox ever adds alternative-name support.
+    used_by: [v1.0.0]
+
+  - run_id: mined_en_2026_11
+    pool: mined_en
+    language: en
+    mined:
+      script: data_tools/cc_index_query.py + data_tools/cc_index_fetch.py
+      method: targeted CC mining, ~3k address forms + ~2k name forms
+      artifacts_local:
+        - data/cc_english_2026/english_forms.csv
+        - data/cc_english_2026/english_all.csv
+      published: false
+    labeled:
+      script: data_tools/llm_label_forms.py
+      model: gpt-5.6-terra
+      forms: 5475
+      fields: 34922
+      cost_usd: 10.34
+      known_gaps: never emits phonetic-*
+    used_by: [v0.3.6, v1.0.0]
+
+  - run_id: generated_2026
+    pool: generated
+    language: multi      # 25 locales
+    mined:
+      script: data_tools/generate_samples.py (with data_tools/gen/)
+      method: >
+        Synthetic. ~70% "hybrid": sample a locale, a purpose and a markup style,
+        build a planned field set, ask an LLM for LOCALIZED LABEL TEXT ONLY, then
+        render. ~30% "mutation": take a real labeled form and ask the LLM to
+        rewrite it for a new locale, carrying the verified labels forward.
+        Rare field types are injected at an elevated rate to rebalance the real
+        corpus, which skews to postal-code / address-level2 / tel / email.
+      published: true
+    labeled:
+      method: correct by construction
+      notes: >
+        The generator writes data-moz-autofill-type itself from its own plan; the
+        LLM never chooses a class. There is no labelling error mode here, only a
+        realism error mode.
+      forms: 3506
+    used_by: [v0.2.x, v0.3.x, v1.0.0]
+
+  - run_id: commoncrawl_weak_2026
+    pool: commoncrawl
+    language: multi      # langdetect; 9146 rows remain "und"
+    mined:
+      script: data_tools/cc_index_query.py
+      artifacts_local: [data/cc_mined_2026/cc_forms_shard*.csv]
+      published: false
+    labeled:
+      script: data_tools/consensus_label.py + data_tools/build_weak_dataset.py
+      method: ML + regex consensus, no per-field LLM cost
+      notes: >
+        Per field: a no-hint classifier's argmax and the ported regex heuristic
+        vote. agree -> keep; regex silent AND model confidence >= 0.90 -> keep;
+        disagree -> LLM audit bucket; both silent -> no row (the field still
+        supplies neighbour context). model_only is dropped for zh/ko/hi, where
+        the audit showed the model unreliable.
+      cost_usd: 0        # audit bucket only, and optional
+      known_gaps: >
+        The weakest labels in the corpus -- nothing human or LLM saw the agreeing
+        majority. Language is inferred by langdetect via data/cc_lang_map.json.
+    used_by: [v0.2.x, v0.3.x, v1.0.0]
+
+  - run_id: qa_suite
+    pool: qa
+    language: multi
+    labeled:
+      method: hand-written
+      notes: curated regression forms maintained alongside the autofill component.
+    used_by: [all]
+
+  - run_id: non_address_2026
+    pool: non_address
+    language: multi
+    labeled:
+      method: hand-written / curated negatives
+      script: data_tools/extract_non_address.py
+    used_by: [v0.3.x, v1.0.0]
+
+  - run_id: commoncrawl_backfill_v101
+    pool: commoncrawl
+    language: multi
+    date: 2026-12-16
+    mined:
+      script: (none -- reuses data/common_crawl/*.html already on disk)
+      published: false
+    labeled:
+      script: corpus/merge_cc_full.py
+      method: >
+        Labels recovered from column 2 of the reference training rows, the same
+        source as the rest of the file-backed CommonCrawl pool. NOT from the
+        HTML's data-moz-autofill-type, which holds the raw weak label and
+        disagrees on 390 forms. Source priority prefers post-cleanup files:
+        training-world-ja2.txt > training-weakmulti3hint.txt >
+        training-endemulti.txt > training-ende.txt > validation-weakmulti3hint.txt.
+        training-ende-precleanup.txt also covers 381 of these forms but predates
+        the label corrections and is deliberately NOT used; 59 forms disagree
+        between the two.
+      cost_usd: 0.0
+    notes: >
+      Backfills the 725 forms the original ingest missed because it was gated on
+      v1.0.0's form list: 165 validation-split forms (now split_hint=holdout) and
+      560 that were in v0.3.4's training set and were evicted from v1.0.0 by the
+      per-language cap. Without them the corpus could reproduce v1.0.0 but not
+      v0.3.4, and the validation split existed only in the git repo. A drift gate
+      confirms all 3,373 previously published records are byte-identical.
+      Sanitizer redacted 4 secret-pattern matches present in the raw source; the
+      published shard scans clean.

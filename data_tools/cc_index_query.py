@@ -56,12 +56,77 @@ URL_HINTS = os.environ.get("URL_HINTS", "").split(",") if os.environ.get("URL_HI
 if URL_HINTS:
     ors = " OR ".join(f"contains(url, '{h}')" for h in URL_HINTS)
     where.append(f"({ors})")
-q = f"""SELECT warc_filename, warc_record_offset AS roff, warc_record_length AS rlen,
-               url, content_languages
-        FROM read_parquet(?)
-        WHERE {' AND '.join(where)} LIMIT {MAXN}"""
-print("querying index (CloudFront throttles -> can take minutes) ...", flush=True)
-rows = con.execute(q, [urls]).fetchall()
+# PER_FILE: the index is sorted by SURT url (i.e. clustered by DOMAIN), so a plain
+# "LIMIT MAXN" over the whole file list early-exits inside the first few parquet
+# files and returns a narrow alphabetical slice of domains. Measured on Japanese:
+# 150,000 rows held only 3,906 distinct domains, 28% of them one hosted-shop
+# platform -- and with PER_DOMAIN=3 at fetch time that caps the yield at 8,130
+# usable pages (98% of fetches wasted). Sampling a slice from EVERY parquet file
+# spreads the draw across the whole alphabet instead.
+# SURT_PREFIXES: the index is sorted by url_surtkey, so for a single-TLD query every
+# matching row lives in one contiguous block and a plain LIMIT truncates it
+# alphabetically. Measured on Japanese: 150k rows covered a-s only, 's' held 41% of
+# domains and t/u/v/x/y/z were nearly absent. Splitting the draw into surtkey prefix
+# buckets ("jp,a", "jp,b", ...) samples the WHOLE block. Row-group stats on the sort
+# key prune each bucket cheaply.
+# NOTE: separator is ';' not ',' -- surtkeys CONTAIN commas ("jp,co,rakuten)/...").
+SURT_PREFIXES = os.environ.get("SURT_PREFIXES", "")
+PER_FILE = int(os.environ.get("PER_FILE", "0"))
+sel = """SELECT warc_filename, warc_record_offset AS roff, warc_record_length AS rlen,
+                url, content_languages"""
+if PER_FILE:
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+    _lock = threading.Lock()
+    rows = []
+    def one(u):
+        c = duckdb.connect()
+        c.execute("INSTALL httpfs; LOAD httpfs;")
+        for st in ["SET threads=1;", "SET http_retries=10;", "SET http_retry_wait_ms=2000;",
+                   "SET http_retry_backoff=2;", "SET http_keep_alive=true;"]:
+            try: c.execute(st)
+            except Exception: pass
+        try:
+            r = c.execute(f"{sel} FROM read_parquet(?) WHERE {' AND '.join(where)} "
+                          f"LIMIT {PER_FILE}", [[u]]).fetchall()
+        except Exception as e:
+            print(f"  file failed: {repr(e)[:70]}", flush=True); return
+        with _lock:
+            rows.extend(r)
+            if len(rows) % 5000 < PER_FILE:
+                print(f"  {len(rows)} rows from {len(urls)} files ...", flush=True)
+    print(f"per-file sampling: {PER_FILE} rows x {len(urls)} files", flush=True)
+    with ThreadPoolExecutor(max_workers=int(os.environ.get("QWORKERS", "4"))) as ex:
+        list(ex.map(one, urls))
+    rows = rows[:MAXN]
+elif SURT_PREFIXES:
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+    pref = [x for x in SURT_PREFIXES.split(";") if x]
+    per = max(MAXN // max(len(pref), 1), 1)
+    _lock = threading.Lock(); rows = []
+    def one(px):
+        c = duckdb.connect(); c.execute("INSTALL httpfs; LOAD httpfs;")
+        for st in ["SET threads=1;", "SET http_retries=10;", "SET http_retry_wait_ms=3000;",
+                   "SET http_retry_backoff=2;", "SET http_keep_alive=true;"]:
+            try: c.execute(st)
+            except Exception: pass
+        w2 = where + [f"starts_with(url_surtkey, '{px}')"]
+        try:
+            r = c.execute(f"{sel} FROM read_parquet(?) WHERE {' AND '.join(w2)} LIMIT {per}",
+                          [urls]).fetchall()
+        except Exception as e:
+            print(f"  prefix {px!r} failed: {repr(e)[:60]}", flush=True); return
+        with _lock:
+            rows.extend(r); print(f"  {px!r}: {len(r)} rows (total {len(rows)})", flush=True)
+    print(f"surtkey-prefix sampling: {len(pref)} buckets x {per} rows", flush=True)
+    with ThreadPoolExecutor(max_workers=int(os.environ.get("QWORKERS", "2"))) as ex:
+        list(ex.map(one, pref))
+    rows = rows[:MAXN]
+else:
+    q = f"{sel} FROM read_parquet(?) WHERE {' AND '.join(where)} LIMIT {MAXN}"
+    print("querying index (CloudFront throttles -> can take minutes) ...", flush=True)
+    rows = con.execute(q, [urls]).fetchall()
 
 out = os.path.join(WDIR, "index_candidates.csv")
 with open(out, "w", newline="", encoding="utf-8") as fh:
