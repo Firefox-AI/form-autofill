@@ -177,10 +177,16 @@ making this base unreproducible forever. It is now also at
 `local-data/runs/trainpool-relabel.txt`
 (sha256 `274bff222e2423e5e94b…`, 58,559 lines).
 
-The published artifact is still on the hub at
+Confirmed in-run by run 529605: `prepare_base` pruned it on the cluster to the
+same 18,473 tokens and the same SHA. This is the simplest of the bases —
+`paraphrase-multilingual-MiniLM-L12-v2` publishes `tokenizer.json`, so no
+borrowed tokenizer, and `--min-count 1` with no top-token fold-in needs no
+`wordfreq`.
+
+The published artifact is also still on the hub at
 `rolf-mozilla/minilm-pruned-notest-relabel`, commit
-`24ea0340b195f14d91211b7bdef132f446fd250b`, so a run can pin that instead of
-rebuilding.
+`24ea0340b195f14d91211b7bdef132f446fd250b`, but pinning it is no longer a way
+to avoid a rebuild — it is just a second copy of what the run produces.
 
 ### 2. Train
 
