@@ -50,6 +50,26 @@ def tracked_files():
     return [p for p in out.decode().split("\0") if p]
 
 
+def _processes_in(path):
+    """Command lines of live processes whose working directory is under `path`."""
+    real = os.path.realpath(path)
+    try:
+        pids = subprocess.run(["pgrep", "-f", "autofill_flow.py"],
+                              capture_output=True, text=True).stdout.split()
+    except FileNotFoundError:
+        return []
+    busy = []
+    for pid in pids:
+        cwd = subprocess.run(["lsof", "-a", "-p", pid, "-d", "cwd", "-Fn"],
+                             capture_output=True, text=True).stdout
+        if any(line[1:].startswith(real) for line in cwd.splitlines()
+               if line.startswith("n")):
+            cmd = subprocess.run(["ps", "-o", "command=", "-p", pid],
+                                 capture_output=True, text=True).stdout.strip()
+            busy.append(f"{pid}  {cmd[:100]}")
+    return busy
+
+
 def main():
     ap = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -61,10 +81,26 @@ def main():
     ap.add_argument("--out", default=DEFAULT_OUT,
                     help="Stage directory to build (default .runstage).")
     ap.add_argument("--keep", action="store_true",
-                    help="Add to an existing stage instead of rebuilding it.")
+                    help="Accepted for compatibility; refreshing in place is "
+                         "now the default.")
+    ap.add_argument("--clean", action="store_true",
+                    help="Delete the stage first. Refuses while a process is "
+                         "running inside it.")
     args = ap.parse_args()
 
-    if not args.keep and os.path.isdir(args.out):
+    # Refresh in place by default. Deleting and recreating the directory pulls
+    # it out from under any `autofill_flow.py run` orchestrating from there:
+    # the recreated directory is a different inode, so the live process's
+    # os.getcwd() raises FileNotFoundError and the run dies between steps with
+    # its remote work already done. Overwriting the files it reads at import
+    # time is harmless by comparison -- Metaflow uploaded the code package when
+    # the run was submitted.
+    if args.clean and os.path.isdir(args.out):
+        busy = _processes_in(args.out)
+        if busy:
+            sys.exit(f"--clean refuses: {len(busy)} process(es) are running in "
+                     f"{args.out}:\n  " + "\n  ".join(busy) +
+                     "\nWipe it after they finish, or re-stage without --clean.")
         shutil.rmtree(args.out)
     os.makedirs(args.out, exist_ok=True)
 

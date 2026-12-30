@@ -77,6 +77,12 @@ uv run python prepare_run.py --data trainpool-relabel.txt \
 Pass every file the run reads **by bare name**: the training/validation/testing
 files for the `--data_variant`, *plus* any prune corpus (step 2).
 
+Re-running it refreshes the stage in place, which is safe while a run is
+orchestrating from there. `--clean` deletes it first and refuses while any
+`autofill_flow.py` process is working inside it: recreating the directory
+gives it a new inode, so a live orchestrator's `os.getcwd()` fails and the run
+dies *between* steps, with its remote work already paid for.
+
 ---
 
 ## 2. Trigger the training run
