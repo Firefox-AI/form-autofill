@@ -9,88 +9,21 @@ This README is the end-to-end path: **clone → data → train → evaluate → 
 validate in Firefox.** Exact arguments for reproducing any shipped release are
 in [`docs/retraining.md`](docs/retraining.md).
 
-New here and want to retrain a release? Read **Reproduce a shipped release**
-below and skip the rest until you need it.
+New here? Read the next section, then work down. Most of what follows is
+about getting *your* data into the model.
 
 ---
 
-## Reproduce a shipped release
+## What you are most likely here to do
 
-Start here if your goal is "retrain v0.3.4 or v1.0.0 and see the same numbers".
-It is four commands. Everything else in this README is the general workflow
-that these are an instance of.
+**Add labeled data and train a model on it.** That is the main path, and it is
+sections 1 through 4 below: get the corpus, add your forms to it, train,
+evaluate, export to Firefox.
 
-**What you need first**
-
-1. This clone, with `uv sync` run (§0) and Outerbounds credentials working.
-2. The historical row files in `local-data/runs/` — **these are not in the
-   clone** (§1A). Without them you cannot reproduce either release.
-
-You do *not* need a base model, a tokenizer, a Hugging Face account, or
-anything in `/tmp` from a previous session. The run builds its own encoder.
-
-**Step 1 — stage** (copies tracked source + the named row files into
-`.runstage/`, so Metaflow uploads 80 MB instead of 1.26 GB):
-
-```bash
-# v0.3.4
-uv run python prepare_run.py --data trainpool-relabel.txt \
-    training-weakmulti3hint.txt validation-weakmulti3hint.txt testing-weakmulti3hint.txt
-
-# v1.0.0
-uv run python prepare_run.py --data training-world-ja.txt testing-world-ja.txt \
-    training-world-ja2.txt testing-world-ja2.txt
-```
-
-Two sets of files because the vocabulary and the training data are chosen
-separately: `trainpool-relabel.txt` / `training-world-ja.txt` are what the
-**vocabulary** is pruned from, the rest is what the model **trains** on.
-
-**Step 2 — run.** Copy the command for your release out of
-[`docs/retraining.md`](docs/retraining.md) and run it from `.runstage`. Don't
-retype the flags; they are long, and the vocabulary hash in them is what proves
-the run is the right one.
-
-```bash
-cd .runstage
-uv run python autofill_flow.py run  <flags from docs/retraining.md>
-```
-
-It orchestrates from your machine, so leave the terminal open: roughly **1
-hour** for v1.0.0, **3-4 hours** for v0.3.4 (same data, far more steps — batch
-8 for 10 epochs against batch 32 for 6).
-
-**Step 3 — check it is the right model.** Within the first two minutes,
-`prepare_base` prints:
-
-```
-vocab: 250002 -> 14596 kept (13225 used in corpus, 5 specials/bytes, 1845 lang-top [ja:2000])
-Vocabulary fingerprint matches: 8c7ccbe6ef032811
-```
-
-That second line is the gate. If the vocabulary drifted — a different corpus
-file, a different library version — the run **fails there** instead of training
-a differently-shaped model you would only notice much later.
-
-**Step 4 — compare.** The `evaluate` step prints test-set metrics at the end.
-Reference points, both fold 0 of 20:
-
-| | accuracy | English | non-English |
-|---|---|---|---|
-| v1.0.0 reproduction, 2026-12-30 | 0.9146 | 0.9544 | 0.9061 |
-
-**What "reproduces" means here.** The *vocabulary* is bit-exact, and that is
-checked automatically. The *weights* are not: the shipped v1.0.0 was trained on
-Apple-silicon MPS and this runs on CUDA, and GPU nondeterminism moves the final
-accuracy by a tenth of a point either way. Two runs of the same recipe on this
-cluster landed 0.9134 and 0.9146 — that spread, about six rows of a 5,400-row
-test set, is the noise floor. Expect to land in the same place, not on the same
-number.
-
-Also note the published "91.4% ML-only" for v1.0.0 is a *browser* measurement,
-not this test-set accuracy. They are close by coincidence; do not compare them.
-
----
+**Retrain v0.3.4 or v1.0.0 exactly.** A narrower job — checking that a shipped
+model can still be rebuilt. It needs the specific row files those builds
+consumed, which are kept outside the repo as check artifacts, and the exact
+flags. Both are in [`docs/retraining.md`](docs/retraining.md).
 
 ## 0. Setup
 
@@ -123,51 +56,79 @@ A training file is CSV with **no header**, one row per form field:
 `label_id` (column 3) is the target class, and `mlData` is the text the model
 reads. Column 2 is the human-readable label name.
 
-**Which path you want depends on what you are doing**, and the two are not
-interchangeable:
-
-| | you want | use |
-|---|---|---|
-| **A** | to retrain a model that already shipped, and compare numbers against it | the **historical row files** — the exact rows that release consumed |
-| **B** | to train a *new* model | the **canonical corpus** — current data, current labels |
-
-### A. Historical row files — for reproducing a release
-
-These live in `local-data/runs/` (gitignored, ~101 MB) and are **not in a
-clone**. `docs/retraining.md` names the files per release. A fresh clone cannot
-reproduce v0.3.4 or v1.0.0 without them; ask whoever owns the backup mirror.
-
-Path B does **not** substitute. The corpus has moved on since both releases —
-label corrections were applied and shards were rebuilt — so regenerating
-v1.0.0's recipe today yields 98,912 rows against the 103,638 it trained on,
-with about 4,000 forms differing and some labels corrected. That is the corpus
-being *better*, not broken, but it is a different dataset and will not
-reproduce a published number.
-
-### B. The canonical corpus — for a new model
+### Get the corpus
 
 One versioned dataset, 31,206 forms, on Hugging Face as
-`Mozilla/form-autofill-corpus` (public; tags `v1.0.0`, `v1.0.1`). A recipe in
-`recipes/` says which pools to draw from, the per-language cap and the shuffle
-seed:
+`Mozilla/form-autofill-corpus` (public). A recipe in `recipes/` says which
+pools to draw from, the per-language cap and the shuffle seed.
 
 ```bash
-uv run python -m corpus.fetch                    # shards -> corpus/data/ (add --revision v1.0.1 to pin)
+uv run python -m corpus.fetch                    # shards -> corpus/data/
+```
 
+### Add your labeled data
+
+A pool is one Parquet shard. `corpus.ingest` reads either shape the corpus
+grew — one JSON object per form with `fields[].label`, or one HTML file per
+form labeled with `data-moz-autofill-type` — sanitises it, and writes the
+shard:
+
+```bash
+uv run python -m corpus.ingest --pool mined_xx \
+    --from path/to/labeled.jsonl \
+    --label-run mined_xx_2027_01 \
+    --out corpus/data/mined_xx.parquet
+```
+
+Two things happen for you here, and both are the point of going through the
+corpus rather than hand-building a `.txt`:
+
+* **Sanitising is an allow-list.** An attribute not on `KEEP_ATTRS` cannot
+  reach the output, so an API key in `data-config` or an inline `<script>` is
+  gone by construction rather than by pattern-matching known secret shapes.
+  Scraped HTML routinely carries other people's credentials; this is what
+  makes a shard safe to publish.
+* **The parity gate.** Ingest refuses to write a shard if sanitising changed
+  even one training row — field discovery, regex hint and final `mlData`
+  string all compared. A corpus that featurises differently from the raw data
+  is worse than no corpus, so a failing shard is not written at all.
+  (`--parity-sample N` checks only the first N; that is for a dry run, never
+  for a shard you intend to use.)
+
+Then add your pool to a recipe's `pools:` list and build the files:
+
+```bash
 SHARDS=$(ls corpus/data/*.parquet | grep -v qa_test)   # qa_test is the held-out test shard
 
-uv run python -m corpus.select --recipe recipes/world-ja2.yaml \
+uv run python -m corpus.select --recipe recipes/my-recipe.yaml \
     --shards $SHARDS --out forms.txt                   # choose forms  (~2 min)
 
 uv run python -m corpus.materialize --shards $SHARDS \
     --only-forms forms.txt --phonetic-detect --phonetic-other \
-    --out training-world-ja2.txt                       # render rows   (~3 min)
+    --out training-mine.txt                            # render rows   (~3 min)
 ```
 
 `$SHARDS` must stay unquoted — these take a list of files, not one string.
 Hint tokens are on by default (`--no-hint` turns them off); `--phonetic-detect`
-and `--phonetic-other` are required by `recipes/world-ja2.yaml` and are what
-make the Japanese furigana classes appear at all.
+and `--phonetic-other` are what make the Japanese furigana classes appear at
+all, and `recipes/world-ja2.yaml` requires them.
+
+Caps are per language and counted in rows, but they drop **whole forms** — the
+triple context format feeds each field its previous and next siblings, so
+splitting a form corrupts the windows of the rows that survive.
+
+### The historical row files
+
+`local-data/runs/` (gitignored, ~101 MB) holds the exact rows each shipped
+release consumed. They were once checked in and were removed from git history
+along with the raw HTML; they are kept now as **check artifacts** — enough to
+rebuild v0.3.4 and v1.0.0 and confirm the pipeline still produces them.
+
+They are not a starting point for new work, and the corpus is not a substitute
+for them. Regenerating v1.0.0's recipe today yields 98,912 rows against the
+103,638 it trained on: about 4,000 forms differ and some labels have since
+been corrected. That is the corpus being better, not broken — but it is a
+different dataset, so it cannot reproduce a published number.
 
 `corpus/browse.py` opens a local browser for the corpus — filter by class,
 language, pool and field count, and see each form rendered with its training
@@ -182,16 +143,20 @@ root this uploads **1.26 GB** on every run (`output-models/` 463 MB,
 directory containing only tracked source plus the datasets the run reads:
 
 ```bash
-uv run python prepare_run.py --data trainpool-relabel.txt \
-    training-weakmulti3hint.txt validation-weakmulti3hint.txt testing-weakmulti3hint.txt
+uv run python prepare_run.py --data training-mine.txt testing-mine.txt
 # Staged .runstage
-#   source    173 tracked files       1.75 MB
-#   data        4 dataset files      29.48 MB
-#   staged                           31.23 MB   (from the repo root it would be ~1259 MB)
+#   source    177 tracked files       1.83 MB
+#   data        2 dataset files      29.48 MB
+#   staged                           31.31 MB   (from the repo root it would be ~1259 MB)
 ```
 
 Pass every file the run reads **by bare name**: the training/validation/testing
-files for the `--data_variant`, *plus* any prune corpus (step 2).
+files for the `--data_variant`, *plus* any prune corpus (step 2) — the
+vocabulary is pruned from a file you name separately, and it is usually the
+training file itself.
+
+`--data` looks in `local-data/runs/` by default (`--data-dir` to point
+elsewhere), so put the files you built in §1 there or pass absolute paths.
 
 Re-running it refreshes the stage in place, which is safe while a run is
 orchestrating from there. `--clean` deletes it first and refuses while any
@@ -208,21 +173,32 @@ Run from the stage directory:
 ```bash
 cd .runstage
 uv run python autofill_flow.py run \
-    --base_model sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2 \
-    --base_revision e8f8c211226b894fcb81acc59f3b34ba3efd5f42 \
-    --prune_corpus trainpool-relabel.txt \
-    --prune_min_count 1 \
-    --expect_vocab_sha256 0c1f6a0181336c79eea657b3b430b9cd26bac2f8b10f40408fb5318fa7b2317e \
-    --data_variant -weakmulti3hint --context_format triple \
-    --encoder_layers 4 --head_interactions True --head_concat_current True \
-    --num_epochs 10 --learning_rate 7e-5 --weight_decay 0.05 --warmup_ratio 0.0 \
-    --train_batch_size 8 --eval_batch_size 8 \
-    --pooling cls --window_size 3 --window_fusion attention \
-    --model_suffix -repro-v034
+    --base_model microsoft/Multilingual-MiniLM-L12-H384 \
+    --base_revision 6e8c1ec6b4ec4e3fc6eb7d2cd834fcd582b61daf \
+    --base_tokenizer sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2 \
+    --base_tokenizer_revision e8f8c211226b894fcb81acc59f3b34ba3efd5f42 \
+    --prune_corpus training-mine.txt \
+    --prune_min_count 30 \
+    --data_variant -mine --context_format triple --head_interactions True \
+    --encoder_layers 4 --keep_top_layers 2 --num_epochs 6 \
+    --learning_rate 5e-5 --weight_decay 0.05 --warmup_ratio 0.1 \
+    --train_batch_size 32 --eval_batch_size 32 \
+    --num_folds 20 --fold_index 0 --fold_seed 20261106 \
+    --model_suffix -mine
 ```
 
-That is v0.3.4, start to finish, with nothing fetched from a personal Hugging
-Face account. `docs/retraining.md` has the same for every shipped release.
+`--data_variant -mine` is how the flow finds your files: it reads
+`training-mine.txt` / `testing-mine.txt` from the stage. Nothing is fetched
+from a personal Hugging Face account, and no base model has to exist on your
+disk — see below.
+
+Note there is **no `--expect_vocab_sha256`** here. That flag pins a run to a
+vocabulary you already know; a new dataset produces a new one. Take the hash
+`prepare_base` prints and pass it on later runs of the same recipe, and drift
+becomes a failed run instead of a quietly different model.
+
+For a shipped release instead, take the whole command from
+[`docs/retraining.md`](docs/retraining.md) rather than editing this one.
 
 The run prints an Outerbounds UI link. `run` orchestrates from your machine, so
 the session must stay up; `AUTOFILL_LOCAL=1 METAFLOW_PROFILE=local` runs every

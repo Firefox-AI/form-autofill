@@ -27,6 +27,69 @@ producing a differently-shaped model.
 
 ---
 
+## How to run one of these
+
+Four steps. You need this clone with `uv sync` done, Outerbounds credentials,
+and the row files named below in `local-data/runs/` — those are **not in the
+clone**; they are kept as check artifacts, enough to rebuild these two models
+and confirm the pipeline still produces them.
+
+You do *not* need a base model, a tokenizer, or a Hugging Face account. The run
+builds its own encoder.
+
+**1. Stage** — copies tracked source plus the named row files into `.runstage/`,
+so Metaflow uploads 80 MB instead of 1.26 GB:
+
+```bash
+# v0.3.4
+uv run python prepare_run.py --data trainpool-relabel.txt \
+    training-weakmulti3hint.txt validation-weakmulti3hint.txt testing-weakmulti3hint.txt
+
+# v1.0.0
+uv run python prepare_run.py --data training-world-ja.txt testing-world-ja.txt \
+    training-world-ja2.txt testing-world-ja2.txt
+```
+
+Two sets of files because the vocabulary and the training data are chosen
+separately: `trainpool-relabel.txt` and `training-world-ja.txt` are what the
+**vocabulary** is pruned from; the rest is what the model **trains** on.
+
+**2. Run** the release's command below, from `.runstage`. Copy it whole — the
+flags are long and the vocabulary hash in them is what proves the run is the
+right one. It orchestrates from your machine, so leave the terminal open:
+roughly **1 hour** for v1.0.0, **3-4 hours** for v0.3.4 (same data, far more
+steps — batch 8 for 10 epochs against batch 32 for 6).
+
+**3. Check the gate.** Within the first two minutes `prepare_base` prints:
+
+```
+vocab: 250002 -> 14596 kept (13225 used in corpus, 5 specials/bytes, 1845 lang-top [ja:2000])
+Vocabulary fingerprint matches: 8c7ccbe6ef032811
+```
+
+If anything feeding the vocabulary drifted, the run **fails there** rather than
+training a differently-shaped model you would notice much later.
+
+**4. Compare.** `evaluate` prints test-set metrics at the end. Measured on this
+cluster, 2026-12-30, both fold 0 of 20:
+
+| v1.0.0 reproduction | accuracy | English | non-English |
+|---|---|---|---|
+| base pruned in-run | 0.9146 | 0.9544 | 0.9061 |
+| base staged by hand | 0.9134 | 0.9579 | 0.9039 |
+
+**What "reproduces" means.** The vocabulary is bit-exact and checked
+automatically. The weights are not: v1.0.0 shipped from Apple-silicon MPS and
+this runs on CUDA, and GPU nondeterminism moves accuracy by a tenth of a point.
+The two rows above are the same recipe twice — that spread, about six rows of a
+5,400-row test set, is the noise floor. Expect to land in the same place, not
+on the same number.
+
+The published "91.4% ML-only" for v1.0.0 is a *browser* measurement, not this
+test-set accuracy. They are close by coincidence; do not compare them.
+
+---
+
 ## v1.0.0 — worldwide (`worldja2`), shipped 2026-12-07
 
 Replaces v0.3.4/5/6. 17.59 MB, ML-only browser accuracy 91.4%.
