@@ -701,6 +701,23 @@ class AutofillFlow(FlowSpec):
 
         else:
             print(f"No base_model given; fine-tuning {self.model_name} directly.")
+            # A staged local base needs its weights to have survived packaging,
+            # and Metaflow packages by SUFFIX: the default .py,.json,.txt takes
+            # config.json and tokenizer.json but leaves model.safetensors
+            # behind, so the directory arrives looking complete and train dies
+            # half an hour later. Check it here, while the message is cheap.
+            if os.path.isdir(self.model_name):
+                weights = ("model.safetensors", "pytorch_model.bin")
+                if not any(os.path.exists(os.path.join(self.model_name, w))
+                           for w in weights):
+                    raise RuntimeError(
+                        f"staged base '{self.model_name}' has no weights "
+                        f"({' or '.join(weights)}); it contains only "
+                        f"{sorted(os.listdir(self.model_name))}.\n"
+                        "Metaflow packages by suffix and the default list has "
+                        "no .safetensors. Re-submit with:\n"
+                        "  METAFLOW_DEFAULT_PACKAGE_SUFFIXES=.py,.json,.txt,"
+                        ".safetensors python autofill_flow.py run ...")
 
         # The lock. Checked whichever way the base arrived -- freshly pruned,
         # reused from another run, or handed in as --model_name. "I reused run

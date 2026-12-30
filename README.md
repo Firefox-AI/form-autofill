@@ -161,9 +161,21 @@ uv run python autofill_flow.py run \
 ```
 
 `--expect_vocab_sha256` still holds: with no prune to check, the run hashes the
-vocabulary of the base you handed it and fails if it is not the one named. The
-base directory is `.py/.json/.txt` plus a `.safetensors` file, so Metaflow
-packages it (~105 MB) and the run is still self-contained.
+vocabulary of the base you handed it and fails if it is not the one named.
+
+**Metaflow packages by suffix, and `.safetensors` is not in the default list**
+(`.py,.json,.txt`), so a staged base arrives with its config and tokenizer but
+*no weights* — `prepare_base` passes, then `train` dies with `Error no file
+named model.safetensors`. Extend the list when submitting:
+
+```bash
+METAFLOW_DEFAULT_PACKAGE_SUFFIXES=.py,.json,.txt,.safetensors \
+    uv run python autofill_flow.py run --model_name pruned-base-worldja ...
+```
+
+That makes the package ~105 MB larger, which is the cost of a self-contained
+run. `prepare_base` checks for the weights up front rather than letting the
+training step discover it.
 
 A base whose checkpoint *does* ship `tokenizer.json` — such as
 `sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2`, used by v0.3.4 —

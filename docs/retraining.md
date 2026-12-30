@@ -111,6 +111,10 @@ uv run python autofill_flow.py run \
     --model_suffix -worldja2-4Ltop2
 ```
 
+Submit it with `METAFLOW_DEFAULT_PACKAGE_SUFFIXES=.py,.json,.txt,.safetensors`
+— the default suffix list excludes `.safetensors`, so the base would otherwise
+arrive without its weights (this is what failed run 529607).
+
 With no prune to check, `--expect_vocab_sha256` hashes the vocabulary of the
 base it was handed, so the lock still holds. Once `tiktoken` is in the training
 image this becomes the ordinary in-run form:
