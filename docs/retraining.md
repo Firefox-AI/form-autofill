@@ -88,20 +88,25 @@ the saved `training_args.bin`:
 | seed | 189 (`seed` and `data_seed`) |
 | epochs | 6 |
 
-Equivalent through the flow. **The base cannot be pruned in-run on the
-cluster**: `microsoft/Multilingual-MiniLM-L12-H384` ships no `tokenizer.json`,
-only `sentencepiece.bpe.model`, so `from_pretrained` attempts a slow→fast
-conversion and dies with `ValueError: tiktoken is required to read a tiktoken
-file` — the GPU image has no `tiktoken`, and `@pypi` cannot supply it without
-`--environment=conda|pypi|fast-bakery`. So build the base with the command
-above, stage it, and pin it by hash:
+Equivalent through the flow, with the base built as part of the run. The one
+wrinkle: `microsoft/Multilingual-MiniLM-L12-H384` publishes no `tokenizer.json`,
+only `sentencepiece.bpe.model`, and the GPU image cannot do the slow→fast
+conversion (`ValueError: tiktoken is required to read a tiktoken file`; `@pypi`
+needs `--environment=conda|pypi|fast-bakery`, which this deployment does not
+run). Its weights load fine, so borrow the vocabulary from the
+sentence-transformers checkpoint, which publishes the same XLM-R tokenizer
+already converted — verified identical in token list, order, normalizer,
+pre-tokenizer, post-processor and decoder, and reproducing `8c7ccbe6…` exactly:
 
 ```bash
-.venv/bin/python prune_vocab.py ... --out .runstage/pruned-base-worldja   # as above
-
 cd .runstage
 uv run python autofill_flow.py run \
-    --model_name pruned-base-worldja \
+    --base_model microsoft/Multilingual-MiniLM-L12-H384 \
+    --base_revision 6e8c1ec6b4ec4e3fc6eb7d2cd834fcd582b61daf \
+    --base_tokenizer sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2 \
+    --base_tokenizer_revision e8f8c211226b894fcb81acc59f3b34ba3efd5f42 \
+    --prune_corpus training-world-ja.txt,testing-world-ja.txt \
+    --prune_min_count 30 --prune_keep_top_tokens ja:2000 \
     --expect_vocab_sha256 8c7ccbe6ef0328110ad7ed9fd68ef9da43ea9b7ad123ebfc032fc1fa030017b4 \
     --data_variant -world-ja2 --context_format triple --head_interactions True \
     --encoder_layers 4 --keep_top_layers 2 --num_epochs 6 \
@@ -111,20 +116,12 @@ uv run python autofill_flow.py run \
     --model_suffix -worldja2-4Ltop2
 ```
 
-Submit it with `METAFLOW_DEFAULT_PACKAGE_SUFFIXES=.py,.json,.txt,.safetensors`
-— the default suffix list excludes `.safetensors`, so the base would otherwise
-arrive without its weights (this is what failed run 529607).
-
-With no prune to check, `--expect_vocab_sha256` hashes the vocabulary of the
-base it was handed, so the lock still holds. Once `tiktoken` is in the training
-image this becomes the ordinary in-run form:
-
-```bash
-    --base_model microsoft/Multilingual-MiniLM-L12-H384 \
-    --base_revision 6e8c1ec6b4ec4e3fc6eb7d2cd834fcd582b61daf \
-    --prune_corpus training-world-ja.txt,testing-world-ja.txt \
-    --prune_min_count 30 --prune_keep_top_tokens ja:2000 \
-```
+The alternative — prune locally and stage the 109 MB base with
+`--model_name`, submitting with
+`METAFLOW_DEFAULT_PACKAGE_SUFFIXES=.py,.json,.txt,.safetensors` so the weights
+are packaged at all — also works, and is what run 529639 did. It is strictly
+worse: it moves the weights through the code package to work around a problem
+in the tokenizer.
 
 ---
 

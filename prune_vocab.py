@@ -268,19 +268,44 @@ def _resolve_revision(model):
 
 
 def prune(model, corpus, out, min_count=1, keep_scripts="", keep_top_tokens="",
-          revision=None, verbose=True):
+          revision=None, tokenizer=None, tokenizer_revision=None, verbose=True):
   """Prune `model`'s embedding table to the vocabulary `corpus` uses.
 
   This is what the CLI runs, exposed so the training flow can build the base
   model as a step of the run instead of depending on a checkpoint someone
   produced by hand. Returns a fingerprint dict identifying every input that
   can change the result, so two runs can be compared without diffing weights.
+
+  `tokenizer` takes the vocabulary from somewhere other than `model` itself.
+  That is for checkpoints publishing only `sentencepiece.bpe.model`, where
+  converting slow->fast needs packages a training image may not have:
+  `microsoft/Multilingual-MiniLM-L12-H384` is XLM-R's tokenizer, and
+  `sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2` publishes that
+  same tokenizer already converted. Weights still come from `model`. The two
+  vocabularies must be the same size as the embedding table, which is checked
+  below, and `vocab_sha256` proves after the fact that the right one was used.
   """
   kw = {"revision": revision} if revision else {}
-  tokenizer = AutoTokenizer.from_pretrained(model, **kw)
+  tok_src = tokenizer or model
+  tok_kw = ({"revision": tokenizer_revision} if tokenizer_revision
+            else (kw if tok_src == model else {}))
+  tokenizer = AutoTokenizer.from_pretrained(tok_src, **tok_kw)
   mdl = AutoModel.from_pretrained(model, **kw)
   if not tokenizer.is_fast:
     raise SystemExit("This tool requires a fast tokenizer.")
+
+  # The table may be LONGER than the vocabulary -- Multilingual-MiniLM pads to
+  # 250037 rows for 250002 tokens -- but never shorter, or ids index off the
+  # end. Equal size is not proof the tokenizer is the right one; the
+  # vocab_sha256 lock downstream is what proves that.
+  rows = mdl.get_input_embeddings().weight.shape[0]
+  if len(tokenizer) > rows:
+    raise SystemExit(
+        f"tokenizer '{tok_src}' has {len(tokenizer)} tokens but '{model}' has "
+        f"only {rows} embedding rows, so its ids index past the table.")
+  if tok_src != model and verbose:
+    print(f"tokenizer from {tok_src}: {len(tokenizer)} tokens "
+          f"into {model}'s {rows} embedding rows")
 
   vocab = json.loads(tokenizer.backend_tokenizer.to_str())["model"]["vocab"]
   old_size = len(vocab)
@@ -331,6 +356,9 @@ def prune(model, corpus, out, min_count=1, keep_scripts="", keep_top_tokens="",
   fingerprint = {
       "base_model": model,
       "base_revision": revision or _resolve_revision(model),
+      "tokenizer_source": tok_src,
+      "tokenizer_revision": (tokenizer_revision or _resolve_revision(tok_src)
+                             if tok_src != model else None),
       "base_vocab": old_size,
       "corpus": [{"path": c, "sha256": _file_digest(c),
                   "lines": sum(1 for _ in open(c, encoding="utf-8", errors="replace"))}
@@ -371,6 +399,12 @@ def main():
                        "(via wordfreq), e.g. 'en:8000,de:8000'. Keeps common language subwords "
                        "even if absent/rare in the corpus -> better generalization to unseen "
                        "forms and realistic OOV only on genuinely rare tokens.")
+  ap.add_argument("--tokenizer", default=None,
+                  help="Take the vocabulary from this model/dir instead of "
+                       "--model, for checkpoints whose own tokenizer cannot be "
+                       "converted here. Must index the same embedding table.")
+  ap.add_argument("--tokenizer-revision", default=None,
+                  help="Pin --tokenizer to a hub revision.")
   ap.add_argument("--revision", default=None,
                   help="Pin the source model to a hub revision (commit sha or tag). "
                        "Recorded in the fingerprint either way.")
@@ -378,7 +412,8 @@ def main():
 
   prune(model=args.model, corpus=args.corpus, out=args.out,
         min_count=args.min_count, keep_scripts=args.keep_scripts,
-        keep_top_tokens=args.keep_top_tokens, revision=args.revision)
+        keep_top_tokens=args.keep_top_tokens, revision=args.revision,
+        tokenizer=args.tokenizer, tokenizer_revision=args.tokenizer_revision)
 
 
 if __name__ == "__main__":

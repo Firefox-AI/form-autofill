@@ -483,6 +483,19 @@ class AutofillFlow(FlowSpec):
              "old behaviour: fine-tune `model_name` directly.",
         default="",
     )
+    base_tokenizer = Parameter(
+        "base_tokenizer",
+        help="Take the vocabulary from this model instead of `base_model`'s "
+             "own, for a checkpoint that publishes no tokenizer.json and "
+             "cannot be converted in this image. It must index the same "
+             "embedding table; --expect_vocab_sha256 proves it did.",
+        default="",
+    )
+    base_tokenizer_revision = Parameter(
+        "base_tokenizer_revision",
+        help="Pin `base_tokenizer` to a hub commit sha or tag.",
+        default="",
+    )
     base_revision = Parameter(
         "base_revision",
         help="Pin `base_model` to a hub commit sha or tag. Recorded in the "
@@ -692,7 +705,9 @@ class AutofillFlow(FlowSpec):
                 min_count=self.prune_min_count,
                 keep_scripts=self.prune_keep_scripts,
                 keep_top_tokens=self.prune_keep_top_tokens,
-                revision=self.base_revision or None)
+                revision=self.base_revision or None,
+                tokenizer=self.base_tokenizer or None,
+                tokenizer_revision=self.base_tokenizer_revision or None)
             self.base_artifact = _zip_dir(out)
             print(f"Built pruned base: {self.base_fingerprint['kept']} tokens "
                   f"from {self.base_fingerprint['base_vocab']}, "

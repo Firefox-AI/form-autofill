@@ -131,55 +131,40 @@ differently-shaped model nobody notices.
 > silently corrected, because changing it would make its numbers
 > non-comparable. New models should prune train-only.
 
-#### When the cluster cannot prune: stage a pre-built base
+#### When a checkpoint has no `tokenizer.json`
 
-`prepare_base` runs inside the GPU image, which has no `tiktoken`. A base whose
-upstream checkpoint ships **no `tokenizer.json`** — notably
-`microsoft/Multilingual-MiniLM-L12-H384`, which carries only
-`sentencepiece.bpe.model` — forces a slow→fast tokenizer conversion that needs
-it, and the step dies with `ValueError: tiktoken is required to read a tiktoken
-file`. (`@pypi` is not a way out: it needs `--environment=conda|pypi|fast-bakery`,
-which this deployment does not run.)
+`prepare_base` runs in the GPU image, which cannot convert a slow tokenizer:
+a checkpoint publishing only `sentencepiece.bpe.model` — notably
+`microsoft/Multilingual-MiniLM-L12-H384`, v1.0.0's base — fails with
+`ValueError: tiktoken is required to read a tiktoken file`. (`@pypi` is no way
+out; it needs `--environment=conda|pypi|fast-bakery`, which this deployment
+does not run.)
 
-Until `tiktoken` is added to the training image, build that base on your
-machine, stage it, and pin it by hash instead:
+Weights are not the problem — `AutoModel.from_pretrained` is happy. So borrow
+the vocabulary from a checkpoint that publishes the *same* tokenizer already
+converted. Multilingual-MiniLM uses XLM-R's tokenizer, and
+`sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2` ships it as
+`tokenizer.json`:
 
 ```bash
-.venv/bin/python prune_vocab.py \
-    --model microsoft/Multilingual-MiniLM-L12-H384 \
-    --revision 6e8c1ec6b4ec4e3fc6eb7d2cd834fcd582b61daf \
-    --corpus local-data/runs/training-world-ja.txt \
-             local-data/runs/testing-world-ja.txt \
-    --min-count 30 --keep-top-tokens ja:2000 \
-    --out .runstage/pruned-base-worldja
-
-cd .runstage
-uv run python autofill_flow.py run \
-    --model_name pruned-base-worldja \
+    --base_model microsoft/Multilingual-MiniLM-L12-H384 \
+    --base_revision 6e8c1ec6b4ec4e3fc6eb7d2cd834fcd582b61daf \
+    --base_tokenizer sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2 \
+    --base_tokenizer_revision e8f8c211226b894fcb81acc59f3b34ba3efd5f42 \
     --expect_vocab_sha256 8c7ccbe6ef0328110ad7ed9fd68ef9da43ea9b7ad123ebfc032fc1fa030017b4 \
-    ...                                      # training flags unchanged
 ```
 
-`--expect_vocab_sha256` still holds: with no prune to check, the run hashes the
-vocabulary of the base you handed it and fails if it is not the one named.
+Verified: the two vocabularies are the same 250,002 tokens in the same order,
+with identical normalizer, pre-tokenizer, post-processor and decoder, and the
+prune reproduces v1.0.0's vocabulary exactly (`8c7ccbe6…`). They differ in one
+flag — `<mask>` has `lstrip: true` in the sentence-transformers copy — which
+cannot matter for text that never contains `<mask>`.
 
-**Metaflow packages by suffix, and `.safetensors` is not in the default list**
-(`.py,.json,.txt`), so a staged base arrives with its config and tokenizer but
-*no weights* — `prepare_base` passes, then `train` dies with `Error no file
-named model.safetensors`. Extend the list when submitting:
-
-```bash
-METAFLOW_DEFAULT_PACKAGE_SUFFIXES=.py,.json,.txt,.safetensors \
-    uv run python autofill_flow.py run --model_name pruned-base-worldja ...
-```
-
-That makes the package ~105 MB larger, which is the cost of a self-contained
-run. `prepare_base` checks for the weights up front rather than letting the
-training step discover it.
-
-A base whose checkpoint *does* ship `tokenizer.json` — such as
-`sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2`, used by v0.3.4 —
-prunes in-run with no trouble.
+Two guards make this safe rather than lucky. The borrowed vocabulary must not
+be longer than the embedding table (Multilingual-MiniLM pads 250,002 tokens to
+250,037 rows, so longer-is-fine is wrong in the other direction), and
+`--expect_vocab_sha256` fails the run if the borrowed tokenizer produces a
+different kept set. Nothing is staged, and the run stays self-contained.
 
 ---
 
