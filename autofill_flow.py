@@ -468,6 +468,70 @@ class AutofillFlow(FlowSpec):
         type=float,
     )
 
+    # --- base-model construction -----------------------------------------
+    # The encoder these runs fine-tune is not a stock checkpoint: it is a
+    # vocab-pruned derivative whose embedding table is chosen BY THE TRAINING
+    # DATA. Historically that derivative was built by hand and passed in via
+    # `model_name`, which is how the v1.0.0 base came to live at
+    # /tmp/minilm-pruned-worldja and then vanish. Setting `base_model` below
+    # makes the flow build it as a step of the run, so the base is an artifact
+    # of the run that used it and the recipe is recorded with the result.
+    base_model = Parameter(
+        "base_model",
+        help="Upstream model to vocab-prune into this run's base, e.g. "
+             "'microsoft/Multilingual-MiniLM-L12-H384'. Empty (default) keeps the "
+             "old behaviour: fine-tune `model_name` directly.",
+        default="",
+    )
+    base_revision = Parameter(
+        "base_revision",
+        help="Pin `base_model` to a hub commit sha or tag. Recorded in the "
+             "fingerprint either way, so an unpinned run still says what it got.",
+        default="",
+    )
+    prune_corpus = Parameter(
+        "prune_corpus",
+        help="Comma-separated dataset files whose tokens the pruned vocabulary "
+             "keeps. Prune over TRAIN (+validation) only to keep honest OOV on "
+             "the test set -- see docs/retraining.md.",
+        default="",
+    )
+    prune_min_count = Parameter(
+        "prune_min_count",
+        help="Keep base tokens occurring at least this many times in the corpus.",
+        default=1,
+        type=int,
+    )
+    prune_keep_scripts = Parameter(
+        "prune_keep_scripts",
+        help="Comma list of Unicode scripts to retain in full regardless of the "
+             "corpus (cjk,hangul,devanagari,arabic,cyrillic,malayalam).",
+        default="",
+    )
+    prune_keep_top_tokens = Parameter(
+        "prune_keep_top_tokens",
+        help="Fold in each language's top-N frequent words via wordfreq, e.g. "
+             "'en:8000,de:8000'. Corpus-independent, so a held-out slice still "
+             "sees realistic OOV.",
+        default="",
+    )
+    base_from_run = Parameter(
+        "base_from_run",
+        help="Reuse the pruned base built by an earlier run, e.g. "
+             "'AutofillFlow/12345'. Skips pruning and takes that run's exact "
+             "base artifact, so a sweep shares one base instead of rebuilding "
+             "(and possibly re-deriving) it per run.",
+        default="",
+    )
+    expect_vocab_sha256 = Parameter(
+        "expect_vocab_sha256",
+        help="Fail the run unless the pruned vocabulary hashes to this value. "
+             "This is the reproducibility lock: it turns silent drift in a "
+             "corpus file, a library version or an argument into a failed run "
+             "rather than a differently-shaped model nobody notices.",
+        default="",
+    )
+
     strip_type_marker = Parameter(
         "strip_type_marker",
         help="Strip the '**'<type> marker from context text (train/val/test) so a "
@@ -478,9 +542,9 @@ class AutofillFlow(FlowSpec):
     )
 
 
-    def _config(self):
+    def _config(self, model_name=None):
         cfg = Config(
-            modelName=self.model_name,
+            modelName=model_name or self.model_name,
             dataVariant=self.data_variant,
             numEpochs=self.num_epochs,
             modelSuffix=self.model_suffix,
@@ -546,6 +610,81 @@ class AutofillFlow(FlowSpec):
               f"gen_ratio={self.gen_to_real_ratio}, cc_ratio={self.cc_to_real_ratio}, "
               f"lora={self.use_lora}, lr={self.learning_rate or 'auto'}, "
               f"train_batch={self.train_batch_size})")
+        self.next(self.prepare_base)
+
+    @maybe_kubernetes(image=GPU_IMAGE)
+    @step
+    def prepare_base(self):
+        """Build (or fetch) the vocab-pruned encoder this run fine-tunes.
+
+        Three paths, in order of precedence:
+
+        * ``base_from_run`` -- take an earlier run's base artifact verbatim.
+          Nothing is recomputed, so a parameter sweep is guaranteed to share one
+          base rather than each arm re-deriving a slightly different vocabulary.
+        * ``base_model`` -- prune it here. The result is stored as a run
+          artifact, so the base can never again be a directory in /tmp that
+          outlives nothing.
+        * neither -- fine-tune ``model_name`` directly, as before.
+        """
+        self.base_artifact = None
+        self.base_fingerprint = None
+
+        if self.base_from_run:
+            from metaflow import Run
+            prior = Run(self.base_from_run)
+            self.base_artifact = prior.data.base_artifact
+            self.base_fingerprint = prior.data.base_fingerprint
+            if self.base_artifact is None:
+                raise RuntimeError(
+                    f"{self.base_from_run} has no pruned base to reuse "
+                    "(it was run without --base_model).")
+            print(f"Reusing base from {self.base_from_run}: "
+                  f"{self.base_fingerprint['kept']} tokens, "
+                  f"vocab sha256 {self.base_fingerprint['vocab_sha256'][:16]}")
+
+        elif self.base_model:
+            from prune_vocab import prune
+            corpus = [c.strip() for c in self.prune_corpus.split(",") if c.strip()]
+            if not corpus:
+                raise RuntimeError("--base_model needs --prune_corpus: the pruned "
+                                   "vocabulary is chosen by the data.")
+            missing = [c for c in corpus if not os.path.exists(c)]
+            if missing:
+                raise RuntimeError(f"prune corpus file(s) not found: {missing}")
+            out = os.path.abspath("output-models/pruned-base")
+            self.base_fingerprint = prune(
+                model=self.base_model, corpus=corpus, out=out,
+                min_count=self.prune_min_count,
+                keep_scripts=self.prune_keep_scripts,
+                keep_top_tokens=self.prune_keep_top_tokens,
+                revision=self.base_revision or None)
+            self.base_artifact = _zip_dir(out)
+            print(f"Built pruned base: {self.base_fingerprint['kept']} tokens "
+                  f"from {self.base_fingerprint['base_vocab']}, "
+                  f"vocab sha256 {self.base_fingerprint['vocab_sha256'][:16]} "
+                  f"({len(self.base_artifact)} bytes archived)")
+
+        else:
+            print(f"No base_model given; fine-tuning {self.model_name} directly.")
+
+        # The lock. Checked for a freshly pruned base AND a reused one, because
+        # "I reused run X" is only a guarantee if X built what you think it did.
+        if self.expect_vocab_sha256:
+            if self.base_fingerprint is None:
+                raise RuntimeError("expect_vocab_sha256 was given but this run "
+                                   "builds no pruned base to check it against.")
+            got = self.base_fingerprint["vocab_sha256"]
+            if got != self.expect_vocab_sha256:
+                raise RuntimeError(
+                    "pruned vocabulary does not match the expected fingerprint.\n"
+                    f"  expected {self.expect_vocab_sha256}\n"
+                    f"  got      {got}\n"
+                    "Something that feeds the vocabulary changed: a corpus file, "
+                    "a library version, the base revision, or a prune argument. "
+                    "The full fingerprint is this run's `base_fingerprint`.")
+            print(f"Vocabulary fingerprint matches: {got[:16]}")
+
         self.next(self.train)
 
     @maybe_kubernetes(image=GPU_IMAGE,
@@ -561,7 +700,15 @@ class AutofillFlow(FlowSpec):
             # GCP secret-manager deps that common.secrets pulls in.
             from common.secrets import load_env
             load_env()
-        cfg = self._config()
+        base_dir = None
+        if self.base_artifact:
+            # Remote @kubernetes steps don't share a filesystem, so the base
+            # comes through the datastore the same way the trained model does.
+            base_dir = os.path.abspath("pruned-base")
+            _unzip_to(self.base_artifact, base_dir)
+            print(f"Fine-tuning the pruned base from {base_dir} "
+                  f"({self.base_fingerprint['kept']} tokens)")
+        cfg = self._config(model_name=base_dir)
         self.save_model_dir = train(cfg)
         # Persist the trained model as a Metaflow artifact so the separate
         # evaluate step can reload it. Remote @kubernetes steps don't share a

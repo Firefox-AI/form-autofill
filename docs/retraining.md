@@ -1,0 +1,234 @@
+# Retraining a shipped model
+
+The exact inputs for every shipped release, recovered and verified. Each entry
+has two halves, because every one of these encoders is a **vocab-pruned
+derivative** whose embedding table is chosen by the training data:
+
+1. **Build the base** — prune an upstream checkpoint down to the vocabulary the
+   data uses. This is the step that used to happen by hand.
+2. **Train** — fine-tune that base.
+
+Get the base wrong and nothing downstream matches, so each entry records the
+vocabulary's SHA-256. Pass it as `--expect_vocab_sha256` and the run fails
+loudly if anything that feeds the vocabulary has drifted, rather than quietly
+producing a differently-shaped model.
+
+> The dataset files below live in `local-data/runs/` and are **not** in git (see
+> `docs/dataset-removal-plan.md`). The forms themselves are in the canonical
+> corpus — `Mozilla/form-autofill-corpus` — but the exact row files these runs
+> consumed are only in `local-data/` and the backup mirror.
+
+---
+
+## v1.0.0 — worldwide (`worldja2`), shipped 2026-12-07
+
+Replaces v0.3.4/5/6. 17.59 MB, ML-only browser accuracy 91.4%.
+
+### 1. Base: 14,596 tokens
+
+```bash
+.venv/bin/python prune_vocab.py \
+    --model microsoft/Multilingual-MiniLM-L12-H384 \
+    --revision 6e8c1ec6b4ec4e3fc6eb7d2cd834fcd582b61daf \
+    --corpus local-data/runs/training-world-ja.txt \
+             local-data/runs/testing-world-ja.txt \
+    --min-count 30 \
+    --keep-top-tokens ja:2000 \
+    --out local-data/base-models/minilm-pruned-worldja
+```
+
+```
+vocab: 250002 -> 14596 kept (13225 used in corpus, 5 specials/bytes,
+                             0 script-block, 1845 lang-top [ja:2000])
+vocab_sha256  8c7ccbe6ef0328110ad7ed9fd68ef9da43ea9b7ad123ebfc032fc1fa030017b4
+```
+
+Verified 2026-12-30: this reproduces the shipped vocabulary exactly — same
+tokens, same order, same SHA — and tokenizes identically to the shipped bundle
+on every probe tried. The only difference in `tokenizer.json` is the
+`truncation` block, which the ONNX export writes.
+
+**Note a methodology deviation here.** This prune includes the *test* file.
+`TRAINING_RUNS.md` §18 says to prune over train only, so the test set keeps
+honest OOV; v1.0.0 did not. The effect is that v1.0.0's reported test accuracy
+is mildly optimistic — no test token was ever out-of-vocabulary. This is
+recorded rather than silently fixed, because changing it would make the numbers
+non-comparable with what shipped. **Prune train-only for the next model.**
+
+### 2. Train
+
+The shipped model was trained by a local script on Apple-silicon MPS, not
+through Metaflow:
+
+```bash
+.venv/bin/python -I data_tools/train_world_local.py \
+    --base local-data/base-models/minilm-pruned-worldja \
+    --layers 4 --keep-top 2 --epochs 6 \
+    --variant -world-ja2 --suffix=-worldja2-4Ltop2
+```
+
+Everything else comes from that script's hardcoded `Config` and is confirmed by
+the saved `training_args.bin`:
+
+| | |
+|---|---|
+| context format | `triple`, `head_interactions=True` |
+| encoder | 4 layers, keep top 2 |
+| optimiser | lr 5e-5, weight decay 0.05, warmup 0.1, linear, `adamw_torch_fused` |
+| batch | 32 train / 32 eval |
+| folds | 20, index 0, seed 20261106 |
+| pooling / window | `cls`, window 3, `attention` fusion |
+| seed | 189 (`seed` and `data_seed`) |
+| epochs | 6 |
+
+Equivalent through the flow, with the base built as part of the run:
+
+```bash
+uv run python autofill_flow.py run \
+    --base_model microsoft/Multilingual-MiniLM-L12-H384 \
+    --base_revision 6e8c1ec6b4ec4e3fc6eb7d2cd834fcd582b61daf \
+    --prune_corpus local-data/runs/training-world-ja.txt,local-data/runs/testing-world-ja.txt \
+    --prune_min_count 30 --prune_keep_top_tokens ja:2000 \
+    --expect_vocab_sha256 8c7ccbe6ef0328110ad7ed9fd68ef9da43ea9b7ad123ebfc032fc1fa030017b4 \
+    --data_variant -world-ja2 --context_format triple --head_interactions True \
+    --encoder_layers 4 --keep_top_layers 2 --num_epochs 6 \
+    --learning_rate 5e-5 --weight_decay 0.05 --warmup_ratio 0.1 \
+    --train_batch_size 32 --eval_batch_size 32 \
+    --num_folds 20 --fold_index 0 --fold_seed 20261106 \
+    --model_suffix -worldja2-4Ltop2
+```
+
+---
+
+## v0.3.4 — multilingual (`tlt5d`)
+
+The model v1.0.0 replaces. Base 18,473 tokens.
+
+### 1. Base
+
+```bash
+.venv/bin/python prune_vocab.py \
+    --model sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2 \
+    --corpus local-data/runs/trainpool-relabel.txt \
+    --min-count 1 \
+    --out local-data/base-models/minilm-pruned-notest-relabel
+```
+
+```
+vocab: 250002 -> 18473 kept (18471 used in corpus, 5 specials/bytes,
+                             0 script-block, 0 lang-top)
+vocab_sha256  0c1f6a0181336c79eea657b3b430b9cd26bac2f8b10f40408fb5318fa7b2317e
+base revision e8f8c211226b894fcb81acc59f3b34ba3efd5f42
+```
+
+This recipe was **not recorded anywhere** and was recovered on 2026-12-30 by
+sweeping candidate corpora and parameters against the surviving vocabulary. It
+reproduces the published base exactly — same tokens, same order, same SHA. It
+is "every token in the train+validation pool, none from test, no frequency
+threshold, no wordfreq top-up", which matches how it was remembered.
+
+The corpus was found as `trainpool-relabel.txt.bak` loose in the repo root,
+matched by the `*.bak` gitignore rule and untracked — one cleanup away from
+making this base unreproducible forever. It is now also at
+`local-data/runs/trainpool-relabel.txt`
+(sha256 `274bff222e2423e5e94b…`, 58,559 lines).
+
+The published artifact is still on the hub at
+`rolf-mozilla/minilm-pruned-notest-relabel`, commit
+`24ea0340b195f14d91211b7bdef132f446fd250b`, so a run can pin that instead of
+rebuilding.
+
+### 2. Train
+
+Recovered from the Metaflow run `AutofillFlow/argo-autofillflow-tlt5d`:
+
+```bash
+uv run python autofill_flow.py run \
+    --base_model sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2 \
+    --base_revision e8f8c211226b894fcb81acc59f3b34ba3efd5f42 \
+    --prune_corpus local-data/runs/trainpool-relabel.txt --prune_min_count 1 \
+    --expect_vocab_sha256 0c1f6a0181336c79eea657b3b430b9cd26bac2f8b10f40408fb5318fa7b2317e \
+    --data_variant -weakmulti3hint --context_format triple \
+    --encoder_layers 4 --head_interactions True --head_concat_current True \
+    --num_epochs 10 --learning_rate 7e-5 --weight_decay 0.05 --warmup_ratio 0.0 \
+    --train_batch_size 8 --eval_batch_size 8 \
+    --pooling cls --window_size 3 --window_fusion attention \
+    --model_suffix triple-wm3hint-interact-wd0.05-ep10
+```
+
+This run predates the k-fold parameters, so it used the flow's own
+train/validation split rather than `--num_folds`.
+
+---
+
+## v0.3.5 — German / EN+DE (`fzlng`)
+
+Base: `rolf-mozilla/minilm-pruned-ende`, 16,816 tokens, built TRAIN-ONLY from
+`training-ende.txt` with `--min-count 2 --keep-top-tokens en:8000,de:8000`
+(see `TRAINING_RUNS.md` §18, which records the verified breakdown).
+
+```bash
+uv run python autofill_flow.py run \
+    --model_name rolf-mozilla/minilm-pruned-ende \
+    --data_variant -ende --context_format triple \
+    --encoder_layers 4 --head_interactions True --head_concat_current True \
+    --num_epochs 10 --learning_rate 5e-5 --weight_decay 0.05 --warmup_ratio 0.1 \
+    --train_batch_size 32 --eval_batch_size 8 \
+    --pooling cls --window_size 3 --window_fusion attention \
+    --num_folds 20 --fold_index 0 --fold_seed 20261106 \
+    --model_suffix -endehyblr5e5b32
+```
+
+---
+
+## v0.3.6 — English (`p6vn4`)
+
+No pruning: English-only TinyBERT, used at its stock 30,522-token vocabulary.
+
+```bash
+uv run python autofill_flow.py run \
+    --model_name huawei-noah/TinyBERT_General_4L_312D \
+    --data_variant -wm3enboostnh --context_format triple \
+    --encoder_layers 0 --keep_top_layers 0 \
+    --head_interactions True --head_concat_current True \
+    --num_epochs 10 --learning_rate 5e-5 --weight_decay 0.05 --warmup_ratio 0.1 \
+    --train_batch_size 32 --eval_batch_size 8 \
+    --pooling cls --window_size 3 --window_fusion attention \
+    --num_folds 20 --fold_index 0 --fold_seed 20261106 \
+    --model_suffix -wm3enboosthybnh
+```
+
+---
+
+## Building the base as part of the run
+
+`autofill_flow.py` has a `prepare_base` step between `start` and `train`:
+
+* `--base_model` (+ `--prune_corpus`, `--prune_min_count`,
+  `--prune_keep_scripts`, `--prune_keep_top_tokens`, `--base_revision`) prunes
+  the base **inside the run**. The result is stored as the run artifact
+  `base_artifact`, and the recipe as `base_fingerprint`.
+* `--base_from_run AutofillFlow/<run_id>` reuses an earlier run's base
+  byte-for-byte, so a parameter sweep shares one base instead of each arm
+  re-deriving its own.
+* `--expect_vocab_sha256 <hex>` fails the run unless the vocabulary matches.
+* Omit all of them and the flow behaves exactly as before, fine-tuning
+  `--model_name` directly.
+
+### What the fingerprint pins
+
+`base_fingerprint` (also written to `prune_fingerprint.json` inside the base
+directory) records every input that can change the vocabulary:
+
+* `base_model` and the resolved `base_revision` — an unpinned run still records
+  the commit it actually got
+* each corpus file's path, SHA-256 and line count
+* `min_count`, `keep_scripts`, `keep_top_tokens`
+* the resulting `kept` count, the per-source breakdown, and `vocab_sha256`
+* versions of `transformers`, `tokenizers`, `torch` and `wordfreq`
+
+That last one matters more than it looks: `--keep-top-tokens` calls
+`wordfreq.top_n_list`, and wordfreq's frequency lists change between releases,
+so the same arguments on a different wordfreq give a different vocabulary.
+`wordfreq` is **not** currently a declared dependency in `pyproject.toml`
+(the version used here is 3.1.1) — worth pinning.
