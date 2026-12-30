@@ -107,6 +107,7 @@ uv run python autofill_flow.py run \
     --base_tokenizer_revision e8f8c211226b894fcb81acc59f3b34ba3efd5f42 \
     --prune_corpus training-world-ja.txt,testing-world-ja.txt \
     --prune_min_count 30 --prune_keep_top_tokens ja:2000 \
+    --prune_keep_top_words data_tools/top_words/ja-2000.json \
     --expect_vocab_sha256 8c7ccbe6ef0328110ad7ed9fd68ef9da43ea9b7ad123ebfc032fc1fa030017b4 \
     --data_variant -world-ja2 --context_format triple --head_interactions True \
     --encoder_layers 4 --keep_top_layers 2 --num_epochs 6 \
@@ -115,6 +116,14 @@ uv run python autofill_flow.py run \
     --num_folds 20 --fold_index 0 --fold_seed 20261106 \
     --model_suffix -worldja2-4Ltop2
 ```
+
+`--prune_keep_top_words` is the second substitution of the same kind: the
+image has no `wordfreq` either, so the `ja:2000` list is frozen into
+`data_tools/top_words/ja-2000.json` (wordfreq 3.1.1) and committed. That is an
+improvement on its own terms — wordfreq's lists change between releases, and
+this prune folds 1,845 tokens in from them, so the installed version was
+quietly choosing part of the vocabulary. Both substitutions together still
+reproduce `8c7ccbe6…` exactly.
 
 The alternative — prune locally and stage the 109 MB base with
 `--model_name`, submitting with

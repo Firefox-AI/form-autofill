@@ -528,6 +528,14 @@ class AutofillFlow(FlowSpec):
              "sees realistic OOV.",
         default="",
     )
+    prune_keep_top_words = Parameter(
+        "prune_keep_top_words",
+        help="Read `prune_keep_top_tokens`' word lists from this frozen JSON "
+             "(prune_vocab.py --dump-top-words) instead of calling wordfreq. "
+             "The training image has no wordfreq, and pinning the words makes "
+             "the vocabulary independent of which release would be installed.",
+        default="",
+    )
     base_from_run = Parameter(
         "base_from_run",
         help="Reuse the pruned base built by an earlier run, e.g. "
@@ -707,7 +715,8 @@ class AutofillFlow(FlowSpec):
                 keep_top_tokens=self.prune_keep_top_tokens,
                 revision=self.base_revision or None,
                 tokenizer=self.base_tokenizer or None,
-                tokenizer_revision=self.base_tokenizer_revision or None)
+                tokenizer_revision=self.base_tokenizer_revision or None,
+                keep_top_words=self.prune_keep_top_words or None)
             self.base_artifact = _zip_dir(out)
             print(f"Built pruned base: {self.base_fingerprint['kept']} tokens "
                   f"from {self.base_fingerprint['base_vocab']}, "

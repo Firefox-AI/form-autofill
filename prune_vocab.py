@@ -114,18 +114,61 @@ def collect_script_ids(vocab, script_names):
           if any(in_script(c) for c in piece)}
 
 
-def collect_top_lang_ids(tokenizer, spec):
-  """Token ids composing each language's top-N frequent words (via wordfreq),
-  so common language subwords survive pruning regardless of the corpus. `spec`
-  is 'lang:N,lang:N' (e.g. 'en:8000,de:8000'); empty -> no-op."""
+def resolve_top_words(spec):
+  """Expand 'lang:N,lang:N' into {lang: [word, ...]} using wordfreq."""
+  from wordfreq import top_n_list
+  words = {}
+  for part in (spec or "").split(","):
+    if not part.strip():
+      continue
+    lang, n = part.split(":")
+    words[lang.strip()] = list(top_n_list(lang.strip(), int(n)))
+  return words
+
+
+def dump_top_words(spec, path):
+  """Freeze a --keep-top-tokens spec to a file, so the prune no longer needs
+  wordfreq installed -- and no longer depends on WHICH wordfreq is installed.
+
+  wordfreq's lists change between releases, which silently changes the
+  vocabulary. Writing the words down turns a library version into data that
+  can be committed, reviewed and hashed. It also lets the prune run in an
+  image without wordfreq, which is the immediate reason this exists.
+  """
+  payload = {"spec": spec,
+             "wordfreq_version": _pkg_version("wordfreq"),
+             "words": resolve_top_words(spec)}
+  with open(path, "w", encoding="utf-8") as fh:
+    json.dump(payload, fh, ensure_ascii=False, indent=1)
+  n = sum(len(v) for v in payload["words"].values())
+  print(f"wrote {n} words for '{spec}' (wordfreq "
+        f"{payload['wordfreq_version']}) -> {path}")
+
+
+def collect_top_lang_ids(tokenizer, spec, words_file=None):
+  """Token ids composing each language's top-N frequent words, so common
+  language subwords survive pruning regardless of the corpus. `spec` is
+  'lang:N,lang:N' (e.g. 'en:8000,de:8000'); empty -> no-op.
+
+  The words come from `words_file` when given (see dump_top_words) and from
+  wordfreq otherwise. Ids are always resolved here, against the tokenizer
+  actually being pruned.
+  """
   spec = (spec or "").strip()
   if not spec:
     return set()
-  from wordfreq import top_n_list
+  if words_file:
+    payload = json.load(open(words_file, encoding="utf-8"))
+    if payload.get("spec") != spec:
+      raise SystemExit(
+          f"{words_file} was frozen for spec '{payload.get('spec')}' but this "
+          f"run asks for '{spec}'. Re-dump it, or fix the spec.")
+    words = payload["words"]
+  else:
+    words = resolve_top_words(spec)
   ids = set()
-  for part in spec.split(","):
-    lang, n = part.split(":")
-    for word in top_n_list(lang.strip(), int(n)):
+  for lang_words in words.values():
+    for word in lang_words:
       ids.update(tokenizer(word, add_special_tokens=False)["input_ids"])
   return ids
 
@@ -268,7 +311,8 @@ def _resolve_revision(model):
 
 
 def prune(model, corpus, out, min_count=1, keep_scripts="", keep_top_tokens="",
-          revision=None, tokenizer=None, tokenizer_revision=None, verbose=True):
+          revision=None, tokenizer=None, tokenizer_revision=None,
+          keep_top_words=None, verbose=True):
   """Prune `model`'s embedding table to the vocabulary `corpus` uses.
 
   This is what the CLI runs, exposed so the training flow can build the base
@@ -316,7 +360,7 @@ def prune(model, corpus, out, min_count=1, keep_scripts="", keep_top_tokens="",
   always |= {i for i, (piece, _score) in enumerate(vocab) if _BYTE_TOKEN.match(piece)}
   scripts = [s.strip() for s in (keep_scripts or "").split(",") if s.strip()]
   script_ids = collect_script_ids(vocab, scripts)
-  top_ids = collect_top_lang_ids(tokenizer, keep_top_tokens)
+  top_ids = collect_top_lang_ids(tokenizer, keep_top_tokens, keep_top_words)
   kept = sorted((used | always | script_ids | top_ids) & set(range(old_size)))
   old2new = {old: new for new, old in enumerate(kept)}
 
@@ -366,6 +410,9 @@ def prune(model, corpus, out, min_count=1, keep_scripts="", keep_top_tokens="",
       "min_count": min_count,
       "keep_scripts": keep_scripts or "",
       "keep_top_tokens": keep_top_tokens or "",
+      "keep_top_words_file": ({"path": keep_top_words,
+                               "sha256": _file_digest(keep_top_words)}
+                              if keep_top_words else None),
       "kept": len(kept),
       "used_in_corpus": len(used),
       "specials_and_bytes": len(always),
@@ -399,6 +446,13 @@ def main():
                        "(via wordfreq), e.g. 'en:8000,de:8000'. Keeps common language subwords "
                        "even if absent/rare in the corpus -> better generalization to unseen "
                        "forms and realistic OOV only on genuinely rare tokens.")
+  ap.add_argument("--keep-top-words", default=None,
+                  help="Read --keep-top-tokens' word lists from this frozen "
+                       "JSON (see --dump-top-words) instead of calling "
+                       "wordfreq. Lets the prune run where wordfreq is not "
+                       "installed, and pins which word list was used.")
+  ap.add_argument("--dump-top-words", default=None, metavar="PATH",
+                  help="Write --keep-top-tokens' word lists to PATH and exit.")
   ap.add_argument("--tokenizer", default=None,
                   help="Take the vocabulary from this model/dir instead of "
                        "--model, for checkpoints whose own tokenizer cannot be "
@@ -410,10 +464,15 @@ def main():
                        "Recorded in the fingerprint either way.")
   args = ap.parse_args()
 
+  if args.dump_top_words:
+    dump_top_words(args.keep_top_tokens, args.dump_top_words)
+    return
+
   prune(model=args.model, corpus=args.corpus, out=args.out,
         min_count=args.min_count, keep_scripts=args.keep_scripts,
         keep_top_tokens=args.keep_top_tokens, revision=args.revision,
-        tokenizer=args.tokenizer, tokenizer_revision=args.tokenizer_revision)
+        tokenizer=args.tokenizer, tokenizer_revision=args.tokenizer_revision,
+        keep_top_words=args.keep_top_words)
 
 
 if __name__ == "__main__":

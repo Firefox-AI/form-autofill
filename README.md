@@ -151,8 +151,23 @@ converted. Multilingual-MiniLM uses XLM-R's tokenizer, and
     --base_revision 6e8c1ec6b4ec4e3fc6eb7d2cd834fcd582b61daf \
     --base_tokenizer sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2 \
     --base_tokenizer_revision e8f8c211226b894fcb81acc59f3b34ba3efd5f42 \
+    --prune_keep_top_words data_tools/top_words/ja-2000.json \
     --expect_vocab_sha256 8c7ccbe6ef0328110ad7ed9fd68ef9da43ea9b7ad123ebfc032fc1fa030017b4 \
 ```
+
+`--prune_keep_top_words` handles the image's *other* missing package. The
+`ja:2000` fold-in calls `wordfreq`, which is not installed either, so the word
+list is frozen into `data_tools/top_words/ja-2000.json` and committed:
+
+```bash
+uv run python prune_vocab.py --keep-top-tokens ja:2000 \
+    --dump-top-words data_tools/top_words/ja-2000.json --model x --corpus x --out x
+```
+
+Worth doing regardless of the image. wordfreq's lists change between releases
+and this prune takes 1,845 tokens from them, so the installed version was
+silently choosing part of the vocabulary; a committed list is reviewable and
+hashed into the fingerprint.
 
 Verified: the two vocabularies are the same 250,002 tokens in the same order,
 with identical normalizer, pre-tokenizer, post-processor and decoder, and the

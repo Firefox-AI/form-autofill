@@ -21,7 +21,9 @@ dependencies = [
     "python-dotenv>=1.0",
     # prune_vocab.py --keep-top-tokens reads wordfreq's frequency lists, which
     # change between releases -- so the version silently selects part of the
-    # model's vocabulary. Pinned for that reason, not for an API.
+    # model's vocabulary. Pinned for that reason, not for an API. Needed only
+    # to --dump-top-words; a prune reading a frozen list (data_tools/top_words/)
+    # does not import it, which is how it runs in an image without wordfreq.
     "wordfreq==3.1.1",
 ]
 
