@@ -33,15 +33,22 @@ Replaces v0.3.4/5/6. 17.59 MB, ML-only browser accuracy 91.4%.
 
 ### 1. Base: 14,596 tokens
 
+**Built by the run** — see step 2; nothing needs to exist on your disk first.
+The equivalent standalone command, for inspecting a base without training
+from it:
+
 ```bash
 .venv/bin/python prune_vocab.py \
     --model microsoft/Multilingual-MiniLM-L12-H384 \
     --revision 6e8c1ec6b4ec4e3fc6eb7d2cd834fcd582b61daf \
+    --tokenizer sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2 \
+    --tokenizer-revision e8f8c211226b894fcb81acc59f3b34ba3efd5f42 \
     --corpus local-data/runs/training-world-ja.txt \
              local-data/runs/testing-world-ja.txt \
     --min-count 30 \
     --keep-top-tokens ja:2000 \
-    --out local-data/base-models/minilm-pruned-worldja
+    --keep-top-words data_tools/top_words/ja-2000.json \
+    --out /tmp/minilm-pruned-worldja
 ```
 
 ```
@@ -69,7 +76,7 @@ through Metaflow:
 
 ```bash
 .venv/bin/python -I data_tools/train_world_local.py \
-    --base local-data/base-models/minilm-pruned-worldja \
+    --base /tmp/minilm-pruned-worldja \
     --layers 4 --keep-top 2 --epochs 6 \
     --variant -world-ja2 --suffix=-worldja2-4Ltop2
 ```
@@ -125,12 +132,13 @@ this prune folds 1,845 tokens in from them, so the installed version was
 quietly choosing part of the vocabulary. Both substitutions together still
 reproduce `8c7ccbe6…` exactly.
 
-The alternative — prune locally and stage the 109 MB base with
-`--model_name`, submitting with
+No base model has to exist locally, and none is passed in: `prepare_base`
+downloads the weights itself. (Run 529639 did it the other way — prune locally,
+stage the 109 MB base, submit with
 `METAFLOW_DEFAULT_PACKAGE_SUFFIXES=.py,.json,.txt,.safetensors` so the weights
-are packaged at all — also works, and is what run 529639 did. It is strictly
-worse: it moves the weights through the code package to work around a problem
-in the tokenizer.
+were packaged at all. `--model_name <dir>` still accepts a staged base, and
+`prepare_base` checks its weights survived packaging, but there is no longer a
+reason to do it.)
 
 ---
 
@@ -140,12 +148,14 @@ The model v1.0.0 replaces. Base 18,473 tokens.
 
 ### 1. Base
 
+Built by the run (step 2). Standalone equivalent:
+
 ```bash
 .venv/bin/python prune_vocab.py \
     --model sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2 \
     --corpus local-data/runs/trainpool-relabel.txt \
     --min-count 1 \
-    --out local-data/base-models/minilm-pruned-notest-relabel
+    --out /tmp/minilm-pruned-notest-relabel
 ```
 
 ```
