@@ -18,6 +18,13 @@ producing a differently-shaped model.
 > corpus — `Mozilla/form-autofill-corpus` — but the exact row files these runs
 > consumed are only in `local-data/` and the backup mirror.
 
+> **`prune_vocab.py` commands run from the repo root; `autofill_flow.py run`
+> commands run from `.runstage`.** Stage first (`prepare_run.py --data ...`,
+> see the README) — it copies the named row files in flat, which is why the
+> flow's `--prune_corpus` takes bare names while `prune_vocab.py --corpus`
+> takes `local-data/runs/` paths. Submitted from the repo root instead,
+> Metaflow uploads 1.26 GB per run.
+
 ---
 
 ## v1.0.0 — worldwide (`worldja2`), shipped 2026-12-07
@@ -81,14 +88,20 @@ the saved `training_args.bin`:
 | seed | 189 (`seed` and `data_seed`) |
 | epochs | 6 |
 
-Equivalent through the flow, with the base built as part of the run:
+Equivalent through the flow. **The base cannot be pruned in-run on the
+cluster**: `microsoft/Multilingual-MiniLM-L12-H384` ships no `tokenizer.json`,
+only `sentencepiece.bpe.model`, so `from_pretrained` attempts a slow→fast
+conversion and dies with `ValueError: tiktoken is required to read a tiktoken
+file` — the GPU image has no `tiktoken`, and `@pypi` cannot supply it without
+`--environment=conda|pypi|fast-bakery`. So build the base with the command
+above, stage it, and pin it by hash:
 
 ```bash
+.venv/bin/python prune_vocab.py ... --out .runstage/pruned-base-worldja   # as above
+
+cd .runstage
 uv run python autofill_flow.py run \
-    --base_model microsoft/Multilingual-MiniLM-L12-H384 \
-    --base_revision 6e8c1ec6b4ec4e3fc6eb7d2cd834fcd582b61daf \
-    --prune_corpus local-data/runs/training-world-ja.txt,local-data/runs/testing-world-ja.txt \
-    --prune_min_count 30 --prune_keep_top_tokens ja:2000 \
+    --model_name pruned-base-worldja \
     --expect_vocab_sha256 8c7ccbe6ef0328110ad7ed9fd68ef9da43ea9b7ad123ebfc032fc1fa030017b4 \
     --data_variant -world-ja2 --context_format triple --head_interactions True \
     --encoder_layers 4 --keep_top_layers 2 --num_epochs 6 \
@@ -96,6 +109,17 @@ uv run python autofill_flow.py run \
     --train_batch_size 32 --eval_batch_size 32 \
     --num_folds 20 --fold_index 0 --fold_seed 20261106 \
     --model_suffix -worldja2-4Ltop2
+```
+
+With no prune to check, `--expect_vocab_sha256` hashes the vocabulary of the
+base it was handed, so the lock still holds. Once `tiktoken` is in the training
+image this becomes the ordinary in-run form:
+
+```bash
+    --base_model microsoft/Multilingual-MiniLM-L12-H384 \
+    --base_revision 6e8c1ec6b4ec4e3fc6eb7d2cd834fcd582b61daf \
+    --prune_corpus training-world-ja.txt,testing-world-ja.txt \
+    --prune_min_count 30 --prune_keep_top_tokens ja:2000 \
 ```
 
 ---
@@ -146,7 +170,7 @@ Recovered from the Metaflow run `AutofillFlow/argo-autofillflow-tlt5d`:
 uv run python autofill_flow.py run \
     --base_model sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2 \
     --base_revision e8f8c211226b894fcb81acc59f3b34ba3efd5f42 \
-    --prune_corpus local-data/runs/trainpool-relabel.txt --prune_min_count 1 \
+    --prune_corpus trainpool-relabel.txt --prune_min_count 1 \
     --expect_vocab_sha256 0c1f6a0181336c79eea657b3b430b9cd26bac2f8b10f40408fb5318fa7b2317e \
     --data_variant -weakmulti3hint --context_format triple \
     --encoder_layers 4 --head_interactions True --head_concat_current True \

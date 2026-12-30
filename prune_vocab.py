@@ -227,6 +227,20 @@ def remap_config_ids(config, old2new):
       setattr(config, attr, old2new[val])
 
 
+def vocab_digest(model_or_dir, revision=None):
+  """sha256 over a tokenizer's vocabulary pieces, in order.
+
+  The same value `prune()` reports as `vocab_sha256`, computed from a saved
+  model instead of from a prune, so a base handed to the flow by any route can
+  be checked against the recipe that was supposed to produce it.
+  """
+  kw = {"revision": revision} if revision else {}
+  tok = AutoTokenizer.from_pretrained(model_or_dir, **kw)
+  pieces = [v[0] if isinstance(v, (list, tuple)) else v
+            for v in json.loads(tok.backend_tokenizer.to_str())["model"]["vocab"]]
+  return hashlib.sha256("\x00".join(pieces).encode()).hexdigest()
+
+
 def _file_digest(path):
   h = hashlib.sha256()
   with open(path, "rb") as fh:

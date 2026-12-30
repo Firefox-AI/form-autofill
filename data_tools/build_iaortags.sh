@@ -24,7 +24,7 @@ $PY data_tools/build_dataset_ff.py \
 
 echo "### [3/3] split train pool by frozen manifest"
 $PY - <<'PY'
-MANIFEST = "datasets/v4_window3/split/validation_files.txt"
+MANIFEST = "dataset-manifests/v4_window3/split/validation_files.txt"
 val = {l.strip() for l in open(MANIFEST, encoding="utf-8") if l.strip()}
 ntr = nva = 0
 with open("trainpool-iaortags.txt", encoding="utf-8") as f, \

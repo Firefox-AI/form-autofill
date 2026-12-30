@@ -81,4 +81,4 @@ f1, with validation support n. Quantization is effectively lossless per field
 ### Artifacts
 - Quantized bb: `onnx/quantization/autofill-tiny-supported-argo-autofillflow-4sjmf/onnx/model_quantized.onnx`
 - Quantized multi-head: `onnx/quantization/autofill-tiny-supported-argo-autofillflow-2mrjb/{encoder/onnx/model_quantized.onnx, head/}`
-- Datasets: `datasets/v1_base` .. `datasets/v3_optrange_nonaddr`
+- Datasets: `dataset-manifests/v1_base` .. `dataset-manifests/v3_optrange_nonaddr`

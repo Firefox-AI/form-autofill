@@ -3,7 +3,7 @@ frozen file-level manifest (seed 20260824), so the -iaor variant stays directly
 comparable to the existing -supported runs. Testing is generated separately."""
 import sys
 
-MANIFEST = "datasets/v4_window3/split/validation_files.txt"  # canonical 562-file split
+MANIFEST = "dataset-manifests/v4_window3/split/validation_files.txt"  # canonical 562-file split
 POOL = "trainpool-iaor.txt"
 TRAIN_OUT = "training-iaor.txt"
 VAL_OUT = "validation-iaor.txt"

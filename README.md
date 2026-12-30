@@ -1,193 +1,343 @@
-Tools for training the local Auto Form Fill model. 
+# Firefox address-autofill model
 
-Instructions on how to run are in autofill_flow.py
+Training, evaluation, and export for the ML field classifier Firefox uses to
+label address-form fields. The shipped model is **v1.0.0** — a worldwide
+multilingual triple-encoder, 17.59 MB (int8 encoder + tokenizer + fp32 fusion
+head), 91.4% ML-only accuracy in-browser.
 
+This README is the end-to-end path: **clone → data → train → evaluate → export →
+validate in Firefox.** Exact arguments for reproducing any shipped release are
+in [`docs/retraining.md`](docs/retraining.md).
 
-Quantizing and evaluating a trained model
+---
 
-The training flow (autofill_flow.py) saves the model as a Metaflow artifact. To
-take a trained run, quantize it to the ONNX variants used by Firefox, and score
-each variant on the test set, use the one-shot pipeline (parameterized by the
-Metaflow run id, so it works for any AutofillFlow run):
+## 0. Setup
 
-```
-# <run-id> <metaflow-namespace> [test-file]
-./quantize_and_eval.sh argo-autofillflow-jt4qd production:autofillflow-0-egrc testing-supported.txt
-```
-
-This runs the steps below and writes per-variant metrics to
-`quantization/autofill-tiny-supported-<run-id>/quantization_eval.csv`. Nothing
-is uploaded. The individual steps (each is a standalone script you can run on
-their own) are:
-
-1. **Extract** the model from the Metaflow run into `outputs/<name>/`:
-
-   ```
-   uv run python extract_model.py \
-       --run-id argo-autofillflow-jt4qd \
-       --namespace production:autofillflow-0-egrc \
-       --output outputs/autofill-tiny-supported-argo-autofillflow-jt4qd
-   ```
-
-2. **Set up** the transformers.js quantizer (done automatically by the pipeline;
-   the extra `onnxscript` + `scikit-learn` deps are needed for export and eval):
-
-   ```
-   git clone https://github.com/huggingface/transformers.js.git /tmp/transformers.js
-   cd /tmp/transformers.js && git checkout 3.8.1 -- scripts/
-   cd scripts && python -m venv venv && source venv/bin/activate
-   pip install -r requirements.txt onnxscript scikit-learn
-   cd ..
-   ```
-
-3. **Export to ONNX** (PyTorch -> ONNX, with onnxslim — required, or the
-   quantizer fails shape inference):
-
-   ```
-   /tmp/transformers.js/scripts/venv/bin/python export_onnx.py \
-       --model-dir outputs/autofill-tiny-supported-argo-autofillflow-jt4qd \
-       --output    quantization/autofill-tiny-supported-argo-autofillflow-jt4qd/onnx
-   ```
-
-4. **Quantize** to the ONNX variants. `--per_channel` is important: it gives each
-   weight-output-channel its own int8 scale and recovers most of the accuracy the
-   8-bit modes (q8/int8/uint8) otherwise lose to per-tensor scaling (e.g. jt4qd q8
-   0.830 -> 0.878). It only affects the 8-bit modes; fp16/q4/bnb4 are unchanged.
-
-   ```
-   cd /tmp/transformers.js
-   ./scripts/venv/bin/python -m scripts.quantize \
-       --input_folder  <repo>/quantization/autofill-tiny-supported-argo-autofillflow-jt4qd/onnx \
-       --output_folder <repo>/quantization/autofill-tiny-supported-argo-autofillflow-jt4qd/onnx \
-       --modes fp16 q8 int8 uint8 q4 q4f16 bnb4 --per_channel
-   ```
-
-   Note on 8-bit choices: `q8` and `int8` are identical for this model (no Conv
-   ops, so q8's auto-selection resolves to signed int8). `uint8` (unsigned,
-   asymmetric) tends to score highest of the 8-bit modes, so it's the recommended
-   8-bit deployment target. `fp16` is effectively lossless if size allows.
-
-5. **Evaluate** every variant on the test set (kappa, accuracy, weighted/balanced
-   accuracy per quantization, written to CSV):
-
-   ```
-   /tmp/transformers.js/scripts/venv/bin/python eval_quantized.py \
-       --model_dir quantization/autofill-tiny-supported-argo-autofillflow-jt4qd \
-       --test_file testing-supported.txt
-   ```
-
-The triple-encoder model (context_format=triple)
-
-The triple model classifies each field from three separately-encoded token
-strings — the field's own tokens (`current`) plus its two neighbors
-(`previous`/`next`), with the aa/bb prefixes stripped — sharing one base
-transformer, followed by an MLP fusion head. It is not a standard Hugging Face
-classifier, so it needs the extra pruning/split steps below. The architecture
-lives in `dotraining.py` (`TripleEncoderForSequenceClassification`). The best
-configuration found is a vocab-pruned multilingual MiniLM base, cut to 4 layers,
-with neighbor-interaction features in the head.
-
-1. **Prune the base model's vocabulary** (recommended). The multilingual MiniLM
-   base spends ~80% of its parameters on a ~250k-token embedding table.
-   `prune_vocab.py` keeps only the tokens that appear in your data, shrinking the
-   model ~4x with no accuracy loss. Pass training + validation only (exclude the
-   test set, so eval stays honest):
-
-   ```
-   uv run python prune_vocab.py \
-       --model sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2 \
-       --corpus processed_datasets/training-supported.txt processed_datasets/validation-supported.txt \
-       --out output-models/minilm-pruned-notest
-   ```
-
-   Push the result to Hugging Face so remote (Argo) training can pull it, then
-   pass it as `--model_name`.
-
-2. **Train.** Triple-specific `autofill_flow.py` parameters (each defaults to the
-   original single-sequence behavior, so they are opt-in):
-
-   - `--context_format triple` — use the triple architecture.
-   - `--encoder_layers N` — keep N evenly-spaced transformer layers (e.g. 4 of
-     12; the base is `MiniLM-L12`). 0 keeps all layers.
-   - `--head_interactions True` — add neighbor-difference features
-     `[cur-prev, cur-next]` to the fusion (helps the MiniLM base; did not help
-     TinyBERT).
-   - `--head_proj_dim D` — shared `Linear(H->D)` bottleneck before fusion (0=off).
-
-   `argo-workflows create` bakes the code **and datasets** into the workflow
-   package, so refresh the local `.txt` files (training in `processed_datasets/`,
-   validation/testing at the repo root — these are read by bare name) and re-run
-   `create` before `trigger` whenever the data changes:
-
-   ```
-   uv run python autofill_flow.py argo-workflows create
-   uv run python autofill_flow.py argo-workflows trigger \
-       --model_name rolf-mozilla/minilm-pruned-notest --context_format triple \
-       --encoder_layers 4 --head_interactions True \
-       --learning_rate 0.00007 --warmup_ratio 0.1 --train_batch_size 32 --num_epochs 13 \
-       --train_file processed_datasets/training-supported.txt \
-       --model_suffix triple-L4-interactions
-   ```
-
-3. **Export + quantize.** The triple model is split into the shared encoder (a
-   plain feature-extraction model that quantizes normally) and the small fp32
-   fusion head:
-
-   ```
-   ./onnx/quantize_triple.sh argo-autofillflow-<run-id> production:autofillflow-0-egrc
-   ```
-
-   This runs: extract -> `onnx/export_triple.py` (splits into `encoder/` +
-   `head/`) -> `onnx/export_onnx.py --task feature-extraction --legacy` (encoder
-   to ONNX) -> transformers.js quantize. Outputs land in
-   `quantization/<name>/`: `encoder/onnx/model_*.onnx` (quantized shared encoder)
-   and `head/` (`head.safetensors` — fusion + classifier weights, kept fp32 — and
-   `head.json`, the inference contract).
-
-   **`--legacy` flag:** torch >= 2.9 defaults to the dynamo ONNX exporter, which
-   emits a broken BERT graph (runtime shape errors / failed quantizer
-   shape-inference). `--legacy` forces the TorchScript exporter, which produces a
-   valid, quantizable graph. Use it for the triple encoder and for any standard
-   (`bb`) model on newer torch.
-
-   **Inference contract** (`head.json`): run the encoder once per field,
-   attention-mask-mean-pool each field's `last_hidden_state` to a vector, then per
-   field apply the head to `concat[e_cur, e_prev, e_next (, e_cur-e_prev,
-   e_cur-e_next)]` -> `Linear -> GELU -> Linear` -> argmax. GELU is the exact
-   (erf) form; the concat order is `head.json`'s `input_order`. Because the
-   encoder runs once per field (not 3x), triple inference costs about the same as
-   the single-sequence model over a whole form.
-
-4. **Evaluate the quantized triple model** (total/close accuracy for fp32 and each
-   quantized encoder variant; reconstructs the head per `head.json`, and the fp32
-   number reproduces the training-time eval):
-
-   ```
-   uv run --with onnxruntime python onnx/eval_triple_quantized.py \
-       --split-dir quantization/autofill-tiny-supported-<run-id> \
-       --test-file testing-supported.txt
-   ```
-
-Cross-model analysis helpers
-
-- `onnx/classwise_int8.py` — per-class support / accuracy / f1 across several
-  models (int8) written to a wide CSV.
-- `data_tools/eval_quantized.py` — quantized eval for standard (`bb`) classifiers
-  (accuracy / kappa per variant); also used by `quantize_and_eval.sh`.
-
-Uploading a model
-
-```
-# Clone, then pull the LFS-managed ONNX files
-  git clone https://huggingface.co/[username]/tinybert-address-autofill
-  cd tinybert-address-autofill
-  git lfs install && git lfs pull
-
-  # Create the destination repo (only needed the first time)
-  huggingface-cli repo create tinybert-address-autofill --type model --organization Mozilla
-
-  # Repoint origin and push
-  git remote set-url origin https://huggingface.co/Mozilla/tinybert-address-autofill
-  git push origin main
+```bash
+git clone https://github.com/Firefox-AI/form-autofill.git
+cd form-autofill
+uv sync                       # or: python -m venv .venv && .venv/bin/pip install -e .
 ```
 
+Metaflow/Outerbounds credentials must already be configured
+(`~/.metaflowconfig/config.json`); check with:
+
+```bash
+uv run python autofill_flow.py show      # prints the DAG if the config resolves
+```
+
+For step 4 you also need a **built Firefox** and the driver harness:
+
+```bash
+git clone https://github.com/mozilla/ml_driver.git ../ml_driver
+cd ../ml_driver && uv sync
+```
+
+---
+
+## 1. Prepare data
+
+Training rows are `src_name,col1,label_id,mlData` CSV with **no header**; the
+label is column 2. Two sources:
+
+**The canonical corpus** (preferred — one versioned dataset, 31,206 forms):
+
+```bash
+uv run python corpus/fetch.py                    # pull Mozilla/form-autofill-corpus
+uv run python -m corpus.select  --recipe recipes/world-ja2.yaml --out forms.txt
+uv run python -m corpus.materialize --shards "$(ls corpus/data/*.parquet | grep -v qa_test)" \
+    --only-forms forms.txt --hint --phonetic-detect --out training-world-ja2.txt
+```
+
+`corpus/browse.py` opens a local browser for the corpus — filter by class,
+language, pool and field count, and see each form rendered with its training
+labels. Use it to spot labelling errors before training on them.
+
+**Historical run files** live in `local-data/runs/` (gitignored, ~101 MB). These
+are the exact rows each shipped release consumed; `docs/retraining.md` names the
+files per release.
+
+### Stage the run directory — do not skip this
+
+Metaflow packages every file under the flow directory matching
+`.py,.json,.txt`, and it **does not read `.gitignore`**. Submitted from the repo
+root this uploads **1.26 GB** on every run (`output-models/` 463 MB,
+`local-data/` 407 MB, tokenizer JSON under `onnx/`). So build a minimal working
+directory containing only tracked source plus the datasets the run reads:
+
+```bash
+uv run python prepare_run.py --data trainpool-relabel.txt \
+    training-weakmulti3hint.txt validation-weakmulti3hint.txt testing-weakmulti3hint.txt
+# Staged .runstage
+#   source    173 tracked files       1.75 MB
+#   data        4 dataset files      29.48 MB
+#   staged                           31.23 MB   (from the repo root it would be ~1259 MB)
+```
+
+Pass every file the run reads **by bare name**: the training/validation/testing
+files for the `--data_variant`, *plus* any prune corpus (step 2).
+
+---
+
+## 2. Trigger the training run
+
+Run from the stage directory:
+
+```bash
+cd .runstage
+uv run python autofill_flow.py run \
+    --base_model sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2 \
+    --base_revision e8f8c211226b894fcb81acc59f3b34ba3efd5f42 \
+    --prune_corpus trainpool-relabel.txt \
+    --prune_min_count 1 \
+    --expect_vocab_sha256 0c1f6a0181336c79eea657b3b430b9cd26bac2f8b10f40408fb5318fa7b2317e \
+    --data_variant -weakmulti3hint --context_format triple \
+    --encoder_layers 4 --head_interactions True --head_concat_current True \
+    --num_epochs 10 --learning_rate 7e-5 --weight_decay 0.05 --warmup_ratio 0.0 \
+    --train_batch_size 8 --eval_batch_size 8 \
+    --pooling cls --window_size 3 --window_fusion attention \
+    --model_suffix -repro-v034
+```
+
+That is v0.3.4, start to finish, with nothing fetched from a personal Hugging
+Face account. `docs/retraining.md` has the same for every shipped release.
+
+The run prints an Outerbounds UI link. `run` orchestrates from your machine, so
+the session must stay up; `AUTOFILL_LOCAL=1 METAFLOW_PROFILE=local` runs every
+step locally instead.
+
+### The base model is built by the run
+
+The encoder is not a stock checkpoint: it is a **vocab-pruned derivative whose
+embedding table is chosen by the training data**. The `prepare_base` step builds
+it between `start` and `train`:
+
+| flag | effect |
+|---|---|
+| `--base_model` + `--prune_corpus` | prune inside the run; the base is stored as the run artifact `base_artifact`, the recipe as `base_fingerprint` |
+| `--base_from_run AutofillFlow/<id>` | reuse an earlier run's base byte-for-byte, so a sweep shares one base |
+| `--expect_vocab_sha256 <hex>` | **fail the run** unless the vocabulary matches |
+| *(none of the above)* | fine-tune `--model_name` directly, as before |
+
+`--expect_vocab_sha256` is the reproducibility lock. The vocabulary depends on
+the corpus files, the prune arguments, the base revision *and* library versions
+— `--prune_keep_top_tokens` reads `wordfreq`, whose frequency lists change
+between releases. The lock turns that drift into a failed run instead of a
+differently-shaped model nobody notices.
+
+> **Prune over train (+validation) only.** Including the test file leaves no
+> out-of-vocabulary tokens at eval and flatters the result. v1.0.0 shipped with
+> the test file included; this is recorded in `docs/retraining.md` rather than
+> silently corrected, because changing it would make its numbers
+> non-comparable. New models should prune train-only.
+
+#### When the cluster cannot prune: stage a pre-built base
+
+`prepare_base` runs inside the GPU image, which has no `tiktoken`. A base whose
+upstream checkpoint ships **no `tokenizer.json`** — notably
+`microsoft/Multilingual-MiniLM-L12-H384`, which carries only
+`sentencepiece.bpe.model` — forces a slow→fast tokenizer conversion that needs
+it, and the step dies with `ValueError: tiktoken is required to read a tiktoken
+file`. (`@pypi` is not a way out: it needs `--environment=conda|pypi|fast-bakery`,
+which this deployment does not run.)
+
+Until `tiktoken` is added to the training image, build that base on your
+machine, stage it, and pin it by hash instead:
+
+```bash
+.venv/bin/python prune_vocab.py \
+    --model microsoft/Multilingual-MiniLM-L12-H384 \
+    --revision 6e8c1ec6b4ec4e3fc6eb7d2cd834fcd582b61daf \
+    --corpus local-data/runs/training-world-ja.txt \
+             local-data/runs/testing-world-ja.txt \
+    --min-count 30 --keep-top-tokens ja:2000 \
+    --out .runstage/pruned-base-worldja
+
+cd .runstage
+uv run python autofill_flow.py run \
+    --model_name pruned-base-worldja \
+    --expect_vocab_sha256 8c7ccbe6ef0328110ad7ed9fd68ef9da43ea9b7ad123ebfc032fc1fa030017b4 \
+    ...                                      # training flags unchanged
+```
+
+`--expect_vocab_sha256` still holds: with no prune to check, the run hashes the
+vocabulary of the base you handed it and fails if it is not the one named. The
+base directory is `.py/.json/.txt` plus a `.safetensors` file, so Metaflow
+packages it (~105 MB) and the run is still self-contained.
+
+A base whose checkpoint *does* ship `tokenizer.json` — such as
+`sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2`, used by v0.3.4 —
+prunes in-run with no trouble.
+
+---
+
+## 3. Evaluate
+
+The flow's `evaluate` step scores the test set automatically and logs to W&B
+when `--wandb_project` is set. Beyond that:
+
+```bash
+# per-class / per-locale confusion for a run
+uv run python confusion_dump.py --run-id <run-id>
+
+# out-of-fold outliers: rows the model disagrees with, i.e. candidate mislabels
+uv run python oof_outliers.py --run-id <run-id>
+
+# does input truncation cost accuracy? (sweeps tokenizer max_length)
+.venv/bin/python data_tools/eval_truncation.py
+
+# peak encoder memory vs. batch size and token length
+.venv/bin/python data_tools/eval_batch_memory.py
+```
+
+`data_tools/` holds the per-language and held-out harnesses used for the shipped
+evaluations (`eval_matrix_data.py`, `german_holdout_eval.py`, `polish_held_eval.py`,
+`score_tail_langs.py`, …). Use `.venv/bin/python` for these.
+
+---
+
+## 4. Export, quantize, and validate in Firefox
+
+### 4a. Split and quantize
+
+The triple model is split into the shared encoder (a plain feature-extraction
+model that quantizes normally) and the small fp32 fusion head:
+
+```bash
+./onnx/quantize_triple.sh argo-autofillflow-<run-id> production:autofillflow-0-egrc
+```
+
+This runs extract → `onnx/export_triple.py` (splits into `encoder/` + `head/`) →
+`onnx/export_onnx.py --task feature-extraction --legacy` → transformers.js
+quantize. Output lands in `quantization/<name>/`.
+
+- **`--legacy` is required.** torch ≥ 2.9 defaults to the dynamo ONNX exporter,
+  which emits a broken BERT graph (runtime shape errors, failed quantizer shape
+  inference). `--legacy` forces the TorchScript exporter.
+- **`--per_channel` matters.** It gives each weight output-channel its own int8
+  scale and recovers most of what per-tensor scaling loses (one model: q8 0.830
+  → 0.878). It affects only the 8-bit modes.
+- `q8` and `int8` are identical here (no Conv ops). int8 is both *smaller* and
+  lossless relative to q4, which skips embeddings — see the quantization notes
+  in `docs/`.
+
+Score every variant offline before shipping:
+
+```bash
+uv run --with onnxruntime python onnx/eval_triple_quantized.py \
+    --split-dir quantization/autofill-tiny-<run-id> \
+    --test-file testing-world-ja2.txt
+```
+
+### 4b. Validate in a real Firefox
+
+Offline accuracy is not browser accuracy: Firefox builds the input string from
+the live DOM. Validate with `ml_driver` against a built Firefox.
+
+```python
+import os
+from pathlib import Path
+os.environ["MOZ_ALLOW_EXTERNAL_ML_HUB"] = "1"
+os.environ["PATH"] = os.path.expanduser(
+    "~/.cache/selenium/geckodriver/mac-arm64/0.37.1") + ":" + os.environ["PATH"]
+from ml_driver.firefox.driver import FirefoxDriver
+
+class Driver(FirefoxDriver):
+    # Upstream calls browser/components/aiwindow/models/Tools.sys.mjs, which no
+    # longer exists in mozilla-central and is irrelevant to autofill.
+    def _after_driver_start(self, driver):
+        self._sync_ml_remote_settings()
+        super(FirefoxDriver, self)._after_driver_start(driver)
+
+d = Driver(model="", auth_config={}, headless=True,
+           firefox_bin=Path("<firefox>/obj-*/dist/Nightly.app/Contents/MacOS/firefox"),
+           ml_prefs={
+               "extensions.formautofill.useml": True,
+               "extensions.formautofill.useml.twoHead": True,
+               "extensions.formautofill.useml.modelVersion": "v1.0.0",
+               "browser.ml.modelHubRootUrl": "https://huggingface.co/",
+               "browser.ml.modelHubUrlTemplate": "{model}/resolve/{revision}",
+           })
+r = d.detect_form_fields(path="local-data/raw/data/testing/be.html",
+                         use_ml=True, use_fathom=False, script_timeout=900)
+```
+
+Three things that will otherwise cost you an afternoon:
+
+- **`firefox_bin` must be the app binary**
+  (`dist/Nightly.app/Contents/MacOS/firefox`), not `dist/bin/firefox`, or
+  Selenium auto-resolves and fails.
+- **geckodriver must be on `PATH`**, else Selenium Manager throws
+  `cpio archive error: bad magic value`.
+- **Silent-fallback trap.** If engine creation fails, `#getEngines` swallows it
+  and FormAutofill scores with regex heuristics instead — the run completes,
+  reports zero errors, and prints a plausible accuracy. **Always assert that
+  `reason == "ml"` appears in the results.** A run containing only
+  `regex-heuristic` is invalid.
+
+A ground-truth label for each field is in the test HTML's
+`data-moz-autofill-type` attribute; match predictions by `identifier`
+(`"{id}/{name}"`).
+
+### 4c. Publish
+
+```bash
+git clone https://huggingface.co/rolf-mozilla/form-autofill-embed
+cd form-autofill-embed && git lfs install && git lfs pull
+# ... replace onnx/model_quantized.onnx + tokenizer.json, tag the release ...
+git remote set-url origin https://huggingface.co/Mozilla/form-autofill-embed
+git push origin main --tags
+```
+
+The encoder and head are versioned **independently but tagged together** —
+`extensions.formautofill.useml.modelVersion` pins one revision across both
+engines, so the head repo needs the same tag name even when its bytes are
+unchanged.
+
+---
+
+## Reference
+
+### The triple-encoder architecture
+
+Each field is classified from three separately-encoded token strings — its own
+tokens (`current`) plus its two neighbours (`previous`/`next`, aa/bb prefixes
+stripped) — through one shared transformer, then an MLP fusion head. Defined in
+`dotraining.py` (`TripleEncoderForSequenceClassification`).
+
+**Inference contract** (`head.json`): run the encoder once per *unique section
+string*, attention-mask-mean-pool each `last_hidden_state`, then per field apply
+the head to `concat[e_cur, e_prev, e_next, e_cur−e_prev, e_cur−e_next]` (1920
+dims) → `Linear → GELU → Linear` → argmax. GELU is the exact (erf) form; the
+concat order is `head.json`'s `input_order`. Pooling is a raw attention-masked
+mean with **no L2 normalisation** — the head was trained on un-normalised
+vectors. An absent neighbour is the empty string, which encodes to a fixed
+non-zero `[CLS][SEP]` embedding, not a zero vector.
+
+Because the encoder runs once per unique section rather than three times per
+field, triple inference costs about the same as the single-sequence model over a
+whole form.
+
+### Layout
+
+| path | what |
+|---|---|
+| `autofill_flow.py` | Metaflow flow: `start → prepare_base → train → evaluate → end` |
+| `dotraining.py` | `Config`, dataset loading, the model, train/eval |
+| `prune_vocab.py` | vocabulary pruning + fingerprint (CLI and `prune()`) |
+| `prepare_run.py` | builds the minimal `.runstage/` working directory |
+| `corpus/` | canonical corpus: fetch, select, materialize, browse |
+| `recipes/` | corpus selection recipes |
+| `onnx/` | export, split, quantize, quantized eval |
+| `data_tools/` | dataset construction, mining, evaluation harnesses |
+| `local-data/` | gitignored: run `.txt` files, raw HTML, mined data |
+| `docs/retraining.md` | **exact commands for every shipped release** |
+
+### Gotchas
+
+- Use `.venv/bin/python` for `data_tools/` scripts.
+- Dataset `.txt` files are read **by bare name from the working directory**, so
+  they must be staged next to the flow file (`prepare_run.py` does this).
+- Never commit raw mined HTML: it contains third-party secrets. The
+  `local-data/mined/` tree is gitignored and its `.html`/`.jsonl`/`.csv` files
+  fall outside Metaflow's package suffixes, so they do not ship with a run.

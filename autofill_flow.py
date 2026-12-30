@@ -542,6 +542,23 @@ class AutofillFlow(FlowSpec):
     )
 
 
+    def _restore_base(self):
+        """Unpack this run's pruned base and return its path (None if unused).
+
+        Both train AND evaluate need it: evaluate_model() builds its tokenizer
+        from cfg.modelName (dotraining.py), so an evaluate step that fell back
+        to the default model_name would tokenize with the wrong vocabulary and
+        index past the pruned embedding table -- a CUDA device-side assert.
+        """
+        if not self.base_artifact:
+            return None
+        base_dir = os.path.abspath("pruned-base")
+        if not os.path.isdir(base_dir):
+            # Remote @kubernetes steps don't share a filesystem, so the base
+            # comes through the datastore the same way the trained model does.
+            _unzip_to(self.base_artifact, base_dir)
+        return base_dir
+
     def _config(self, model_name=None):
         cfg = Config(
             modelName=model_name or self.model_name,
@@ -603,7 +620,16 @@ class AutofillFlow(FlowSpec):
         self.save_model_dir = cfg.saveModelDir
         self.save_model_name = cfg.saveModelName
         train_file = self.train_file or f"training{self.data_variant}.txt"
-        print(f"Training {self.model_name} -> {self.save_model_dir} "
+        # Name the encoder this run will ACTUALLY fine-tune. Reporting
+        # model_name while --base_model is set describes a checkpoint the run
+        # never touches.
+        if self.base_from_run:
+            source = f"base reused from {self.base_from_run}"
+        elif self.base_model:
+            source = f"{self.base_model} (vocab-pruned in prepare_base)"
+        else:
+            source = self.model_name
+        print(f"Training {source} -> {self.save_model_dir} "
               f"({self.num_epochs} epochs, variant '{self.data_variant}', "
               f"train_file '{train_file}', english_only={self.english_only}, "
               f"context_format={self.context_format}, "
@@ -612,6 +638,14 @@ class AutofillFlow(FlowSpec):
               f"train_batch={self.train_batch_size})")
         self.next(self.prepare_base)
 
+    # NOTE: some upstream bases ship only `sentencepiece.bpe.model` and no
+    # `tokenizer.json` (microsoft/Multilingual-MiniLM-L12-H384, v1.0.0's base),
+    # so loading them forces a slow->fast tokenizer conversion the GPU image
+    # cannot do -- it lacks tiktoken. Layering it with @pypi would require
+    # --environment=fast-bakery for EVERY step, rebuilding the GPU environment
+    # too. Until the image carries tiktoken, build such a base out-of-band with
+    # prune_vocab.py and pass the directory as --model_name together with
+    # --expect_vocab_sha256, which verifies it just as strictly.
     @maybe_kubernetes(image=GPU_IMAGE)
     @step
     def prepare_base(self):
@@ -668,13 +702,21 @@ class AutofillFlow(FlowSpec):
         else:
             print(f"No base_model given; fine-tuning {self.model_name} directly.")
 
-        # The lock. Checked for a freshly pruned base AND a reused one, because
-        # "I reused run X" is only a guarantee if X built what you think it did.
+        # The lock. Checked whichever way the base arrived -- freshly pruned,
+        # reused from another run, or handed in as --model_name. "I reused run
+        # X" is only a guarantee if X built what you think it did, and a base
+        # someone staged by hand is exactly the case worth checking.
         if self.expect_vocab_sha256:
-            if self.base_fingerprint is None:
-                raise RuntimeError("expect_vocab_sha256 was given but this run "
-                                   "builds no pruned base to check it against.")
-            got = self.base_fingerprint["vocab_sha256"]
+            if self.base_fingerprint is not None:
+                got = self.base_fingerprint["vocab_sha256"]
+            else:
+                # No prune this run: verify the vocabulary of --model_name
+                # itself. This is the route for a base whose upstream tokenizer
+                # cannot be converted in this image (see docs/retraining.md).
+                from prune_vocab import vocab_digest
+                got = vocab_digest(self.model_name)
+                print(f"Verifying the vocabulary of {self.model_name} directly "
+                      "(no prune this run)")
             if got != self.expect_vocab_sha256:
                 raise RuntimeError(
                     "pruned vocabulary does not match the expected fingerprint.\n"
@@ -700,12 +742,8 @@ class AutofillFlow(FlowSpec):
             # GCP secret-manager deps that common.secrets pulls in.
             from common.secrets import load_env
             load_env()
-        base_dir = None
-        if self.base_artifact:
-            # Remote @kubernetes steps don't share a filesystem, so the base
-            # comes through the datastore the same way the trained model does.
-            base_dir = os.path.abspath("pruned-base")
-            _unzip_to(self.base_artifact, base_dir)
+        base_dir = self._restore_base()
+        if base_dir:
             print(f"Fine-tuning the pruned base from {base_dir} "
                   f"({self.base_fingerprint['kept']} tokens)")
         cfg = self._config(model_name=base_dir)
@@ -730,7 +768,7 @@ class AutofillFlow(FlowSpec):
             # Loads WANDB_API_KEY before we resume the run to log metrics.
             from common.secrets import load_env
             load_env()
-        cfg = self._config()
+        cfg = self._config(model_name=self._restore_base())
         # Restore the model packaged by the train step into the directory the
         # classifier pipeline expects to load from.
         _unzip_to(self.model_artifact, cfg.saveModelDir)
