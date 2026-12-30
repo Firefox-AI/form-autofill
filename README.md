@@ -9,6 +9,87 @@ This README is the end-to-end path: **clone → data → train → evaluate → 
 validate in Firefox.** Exact arguments for reproducing any shipped release are
 in [`docs/retraining.md`](docs/retraining.md).
 
+New here and want to retrain a release? Read **Reproduce a shipped release**
+below and skip the rest until you need it.
+
+---
+
+## Reproduce a shipped release
+
+Start here if your goal is "retrain v0.3.4 or v1.0.0 and see the same numbers".
+It is four commands. Everything else in this README is the general workflow
+that these are an instance of.
+
+**What you need first**
+
+1. This clone, with `uv sync` run (§0) and Outerbounds credentials working.
+2. The historical row files in `local-data/runs/` — **these are not in the
+   clone** (§1A). Without them you cannot reproduce either release.
+
+You do *not* need a base model, a tokenizer, a Hugging Face account, or
+anything in `/tmp` from a previous session. The run builds its own encoder.
+
+**Step 1 — stage** (copies tracked source + the named row files into
+`.runstage/`, so Metaflow uploads 80 MB instead of 1.26 GB):
+
+```bash
+# v0.3.4
+uv run python prepare_run.py --data trainpool-relabel.txt \
+    training-weakmulti3hint.txt validation-weakmulti3hint.txt testing-weakmulti3hint.txt
+
+# v1.0.0
+uv run python prepare_run.py --data training-world-ja.txt testing-world-ja.txt \
+    training-world-ja2.txt testing-world-ja2.txt
+```
+
+Two sets of files because the vocabulary and the training data are chosen
+separately: `trainpool-relabel.txt` / `training-world-ja.txt` are what the
+**vocabulary** is pruned from, the rest is what the model **trains** on.
+
+**Step 2 — run.** Copy the command for your release out of
+[`docs/retraining.md`](docs/retraining.md) and run it from `.runstage`. Don't
+retype the flags; they are long, and the vocabulary hash in them is what proves
+the run is the right one.
+
+```bash
+cd .runstage
+uv run python autofill_flow.py run  <flags from docs/retraining.md>
+```
+
+It orchestrates from your machine, so leave the terminal open: roughly **1
+hour** for v1.0.0, **3-4 hours** for v0.3.4 (same data, far more steps — batch
+8 for 10 epochs against batch 32 for 6).
+
+**Step 3 — check it is the right model.** Within the first two minutes,
+`prepare_base` prints:
+
+```
+vocab: 250002 -> 14596 kept (13225 used in corpus, 5 specials/bytes, 1845 lang-top [ja:2000])
+Vocabulary fingerprint matches: 8c7ccbe6ef032811
+```
+
+That second line is the gate. If the vocabulary drifted — a different corpus
+file, a different library version — the run **fails there** instead of training
+a differently-shaped model you would only notice much later.
+
+**Step 4 — compare.** The `evaluate` step prints test-set metrics at the end.
+Reference points, both fold 0 of 20:
+
+| | accuracy | English | non-English |
+|---|---|---|---|
+| v1.0.0 reproduction, 2026-12-30 | 0.9146 | 0.9544 | 0.9061 |
+
+**What "reproduces" means here.** The *vocabulary* is bit-exact, and that is
+checked automatically. The *weights* are not: the shipped v1.0.0 was trained on
+Apple-silicon MPS and this runs on CUDA, and GPU nondeterminism moves the final
+accuracy by a tenth of a point either way. Two runs of the same recipe on this
+cluster landed 0.9134 and 0.9146 — that spread, about six rows of a 5,400-row
+test set, is the noise floor. Expect to land in the same place, not on the same
+number.
+
+Also note the published "91.4% ML-only" for v1.0.0 is a *browser* measurement,
+not this test-set accuracy. They are close by coincidence; do not compare them.
+
 ---
 
 ## 0. Setup
@@ -37,25 +118,60 @@ cd ../ml_driver && uv sync
 
 ## 1. Prepare data
 
-Training rows are `src_name,col1,label_id,mlData` CSV with **no header**; the
-label is column 2. Two sources:
+A training file is CSV with **no header**, one row per form field:
+`src_name,col1,label_id,mlData` — `src_name` groups rows into a form,
+`label_id` (column 3) is the target class, and `mlData` is the text the model
+reads. Column 2 is the human-readable label name.
 
-**The canonical corpus** (preferred — one versioned dataset, 31,206 forms):
+**Which path you want depends on what you are doing**, and the two are not
+interchangeable:
+
+| | you want | use |
+|---|---|---|
+| **A** | to retrain a model that already shipped, and compare numbers against it | the **historical row files** — the exact rows that release consumed |
+| **B** | to train a *new* model | the **canonical corpus** — current data, current labels |
+
+### A. Historical row files — for reproducing a release
+
+These live in `local-data/runs/` (gitignored, ~101 MB) and are **not in a
+clone**. `docs/retraining.md` names the files per release. A fresh clone cannot
+reproduce v0.3.4 or v1.0.0 without them; ask whoever owns the backup mirror.
+
+Path B does **not** substitute. The corpus has moved on since both releases —
+label corrections were applied and shards were rebuilt — so regenerating
+v1.0.0's recipe today yields 98,912 rows against the 103,638 it trained on,
+with about 4,000 forms differing and some labels corrected. That is the corpus
+being *better*, not broken, but it is a different dataset and will not
+reproduce a published number.
+
+### B. The canonical corpus — for a new model
+
+One versioned dataset, 31,206 forms, on Hugging Face as
+`Mozilla/form-autofill-corpus` (public; tags `v1.0.0`, `v1.0.1`). A recipe in
+`recipes/` says which pools to draw from, the per-language cap and the shuffle
+seed:
 
 ```bash
-uv run python corpus/fetch.py                    # pull Mozilla/form-autofill-corpus
-uv run python -m corpus.select  --recipe recipes/world-ja2.yaml --out forms.txt
-uv run python -m corpus.materialize --shards "$(ls corpus/data/*.parquet | grep -v qa_test)" \
-    --only-forms forms.txt --hint --phonetic-detect --out training-world-ja2.txt
+uv run python -m corpus.fetch                    # shards -> corpus/data/ (add --revision v1.0.1 to pin)
+
+SHARDS=$(ls corpus/data/*.parquet | grep -v qa_test)   # qa_test is the held-out test shard
+
+uv run python -m corpus.select --recipe recipes/world-ja2.yaml \
+    --shards $SHARDS --out forms.txt                   # choose forms  (~2 min)
+
+uv run python -m corpus.materialize --shards $SHARDS \
+    --only-forms forms.txt --phonetic-detect --phonetic-other \
+    --out training-world-ja2.txt                       # render rows   (~3 min)
 ```
+
+`$SHARDS` must stay unquoted — these take a list of files, not one string.
+Hint tokens are on by default (`--no-hint` turns them off); `--phonetic-detect`
+and `--phonetic-other` are required by `recipes/world-ja2.yaml` and are what
+make the Japanese furigana classes appear at all.
 
 `corpus/browse.py` opens a local browser for the corpus — filter by class,
 language, pool and field count, and see each form rendered with its training
 labels. Use it to spot labelling errors before training on them.
-
-**Historical run files** live in `local-data/runs/` (gitignored, ~101 MB). These
-are the exact rows each shipped release consumed; `docs/retraining.md` names the
-files per release.
 
 ### Stage the run directory — do not skip this
 
