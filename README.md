@@ -1,9 +1,11 @@
 # Firefox address-autofill model
 
 Training, evaluation, and export for the ML field classifier Firefox uses to
-label address-form fields. The shipped model is **v1.0.0** — a worldwide
+label address-form fields locally.
+
+The shipped models are **v1.0.0** — a worldwide
 multilingual triple-encoder, 17.59 MB (int8 encoder + tokenizer + fp32 fusion
-head), 91.4% ML-only accuracy in-browser.
+head), 91.4% ML-only accuracy in-browser. v0.3.4 also is shipping.
 
 This README is the end-to-end path: **clone → data → train → evaluate → export →
 validate in Firefox.** Exact arguments for reproducing any shipped release are
@@ -266,12 +268,6 @@ Worth doing regardless of the image. wordfreq's lists change between releases
 and this prune takes 1,845 tokens from them, so the installed version was
 silently choosing part of the vocabulary; a committed list is reviewable and
 hashed into the fingerprint.
-
-Verified: the two vocabularies are the same 250,002 tokens in the same order,
-with identical normalizer, pre-tokenizer, post-processor and decoder, and the
-prune reproduces v1.0.0's vocabulary exactly (`8c7ccbe6…`). They differ in one
-flag — `<mask>` has `lstrip: true` in the sentence-transformers copy — which
-cannot matter for text that never contains `<mask>`.
 
 Two guards make this safe rather than lucky. The borrowed vocabulary must not
 be longer than the embedding table (Multilingual-MiniLM pads 250,002 tokens to
