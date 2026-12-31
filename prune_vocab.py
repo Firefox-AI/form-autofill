@@ -31,7 +31,10 @@ Notes / assumptions:
 """
 
 import argparse
+import hashlib
+import importlib.metadata
 import json
+import os
 import re
 
 import torch
@@ -111,18 +114,61 @@ def collect_script_ids(vocab, script_names):
           if any(in_script(c) for c in piece)}
 
 
-def collect_top_lang_ids(tokenizer, spec):
-  """Token ids composing each language's top-N frequent words (via wordfreq),
-  so common language subwords survive pruning regardless of the corpus. `spec`
-  is 'lang:N,lang:N' (e.g. 'en:8000,de:8000'); empty -> no-op."""
+def resolve_top_words(spec):
+  """Expand 'lang:N,lang:N' into {lang: [word, ...]} using wordfreq."""
+  from wordfreq import top_n_list
+  words = {}
+  for part in (spec or "").split(","):
+    if not part.strip():
+      continue
+    lang, n = part.split(":")
+    words[lang.strip()] = list(top_n_list(lang.strip(), int(n)))
+  return words
+
+
+def dump_top_words(spec, path):
+  """Freeze a --keep-top-tokens spec to a file, so the prune no longer needs
+  wordfreq installed -- and no longer depends on WHICH wordfreq is installed.
+
+  wordfreq's lists change between releases, which silently changes the
+  vocabulary. Writing the words down turns a library version into data that
+  can be committed, reviewed and hashed. It also lets the prune run in an
+  image without wordfreq, which is the immediate reason this exists.
+  """
+  payload = {"spec": spec,
+             "wordfreq_version": _pkg_version("wordfreq"),
+             "words": resolve_top_words(spec)}
+  with open(path, "w", encoding="utf-8") as fh:
+    json.dump(payload, fh, ensure_ascii=False, indent=1)
+  n = sum(len(v) for v in payload["words"].values())
+  print(f"wrote {n} words for '{spec}' (wordfreq "
+        f"{payload['wordfreq_version']}) -> {path}")
+
+
+def collect_top_lang_ids(tokenizer, spec, words_file=None):
+  """Token ids composing each language's top-N frequent words, so common
+  language subwords survive pruning regardless of the corpus. `spec` is
+  'lang:N,lang:N' (e.g. 'en:8000,de:8000'); empty -> no-op.
+
+  The words come from `words_file` when given (see dump_top_words) and from
+  wordfreq otherwise. Ids are always resolved here, against the tokenizer
+  actually being pruned.
+  """
   spec = (spec or "").strip()
   if not spec:
     return set()
-  from wordfreq import top_n_list
+  if words_file:
+    payload = json.load(open(words_file, encoding="utf-8"))
+    if payload.get("spec") != spec:
+      raise SystemExit(
+          f"{words_file} was frozen for spec '{payload.get('spec')}' but this "
+          f"run asks for '{spec}'. Re-dump it, or fix the spec.")
+    words = payload["words"]
+  else:
+    words = resolve_top_words(spec)
   ids = set()
-  for part in spec.split(","):
-    lang, n = part.split(":")
-    for word in top_n_list(lang.strip(), int(n)):
+  for lang_words in words.values():
+    for word in lang_words:
       ids.update(tokenizer(word, add_special_tokens=False)["input_ids"])
   return ids
 
@@ -224,6 +270,164 @@ def remap_config_ids(config, old2new):
       setattr(config, attr, old2new[val])
 
 
+def vocab_digest(model_or_dir, revision=None):
+  """sha256 over a tokenizer's vocabulary pieces, in order.
+
+  The same value `prune()` reports as `vocab_sha256`, computed from a saved
+  model instead of from a prune, so a base handed to the flow by any route can
+  be checked against the recipe that was supposed to produce it.
+  """
+  kw = {"revision": revision} if revision else {}
+  tok = AutoTokenizer.from_pretrained(model_or_dir, **kw)
+  pieces = [v[0] if isinstance(v, (list, tuple)) else v
+            for v in json.loads(tok.backend_tokenizer.to_str())["model"]["vocab"]]
+  return hashlib.sha256("\x00".join(pieces).encode()).hexdigest()
+
+
+def _file_digest(path):
+  h = hashlib.sha256()
+  with open(path, "rb") as fh:
+    for chunk in iter(lambda: fh.read(1 << 20), b""):
+      h.update(chunk)
+  return h.hexdigest()
+
+
+def _pkg_version(name):
+  try:
+    return importlib.metadata.version(name)
+  except Exception:
+    return None
+
+
+def _resolve_revision(model):
+  """The hub commit a model name resolves to, or None for a local path."""
+  if os.path.isdir(model):
+    return None
+  try:
+    from huggingface_hub import model_info
+    return model_info(model).sha
+  except Exception:
+    return None
+
+
+def prune(model, corpus, out, min_count=1, keep_scripts="", keep_top_tokens="",
+          revision=None, tokenizer=None, tokenizer_revision=None,
+          keep_top_words=None, verbose=True):
+  """Prune `model`'s embedding table to the vocabulary `corpus` uses.
+
+  This is what the CLI runs, exposed so the training flow can build the base
+  model as a step of the run instead of depending on a checkpoint someone
+  produced by hand. Returns a fingerprint dict identifying every input that
+  can change the result, so two runs can be compared without diffing weights.
+
+  `tokenizer` takes the vocabulary from somewhere other than `model` itself.
+  That is for checkpoints publishing only `sentencepiece.bpe.model`, where
+  converting slow->fast needs packages a training image may not have:
+  `microsoft/Multilingual-MiniLM-L12-H384` is XLM-R's tokenizer, and
+  `sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2` publishes that
+  same tokenizer already converted. Weights still come from `model`. The two
+  vocabularies must be the same size as the embedding table, which is checked
+  below, and `vocab_sha256` proves after the fact that the right one was used.
+  """
+  kw = {"revision": revision} if revision else {}
+  tok_src = tokenizer or model
+  tok_kw = ({"revision": tokenizer_revision} if tokenizer_revision
+            else (kw if tok_src == model else {}))
+  tokenizer = AutoTokenizer.from_pretrained(tok_src, **tok_kw)
+  mdl = AutoModel.from_pretrained(model, **kw)
+  if not tokenizer.is_fast:
+    raise SystemExit("This tool requires a fast tokenizer.")
+
+  # The table may be LONGER than the vocabulary -- Multilingual-MiniLM pads to
+  # 250037 rows for 250002 tokens -- but never shorter, or ids index off the
+  # end. Equal size is not proof the tokenizer is the right one; the
+  # vocab_sha256 lock downstream is what proves that.
+  rows = mdl.get_input_embeddings().weight.shape[0]
+  if len(tokenizer) > rows:
+    raise SystemExit(
+        f"tokenizer '{tok_src}' has {len(tokenizer)} tokens but '{model}' has "
+        f"only {rows} embedding rows, so its ids index past the table.")
+  if tok_src != model and verbose:
+    print(f"tokenizer from {tok_src}: {len(tokenizer)} tokens "
+          f"into {model}'s {rows} embedding rows")
+
+  vocab = json.loads(tokenizer.backend_tokenizer.to_str())["model"]["vocab"]
+  old_size = len(vocab)
+
+  used = collect_used_ids(tokenizer, iter_texts(corpus), min_count)
+  always = set(tokenizer.all_special_ids)
+  always |= set(tokenizer.added_tokens_decoder.keys())
+  always |= {i for i, (piece, _score) in enumerate(vocab) if _BYTE_TOKEN.match(piece)}
+  scripts = [s.strip() for s in (keep_scripts or "").split(",") if s.strip()]
+  script_ids = collect_script_ids(vocab, scripts)
+  top_ids = collect_top_lang_ids(tokenizer, keep_top_tokens, keep_top_words)
+  kept = sorted((used | always | script_ids | top_ids) & set(range(old_size)))
+  old2new = {old: new for new, old in enumerate(kept)}
+
+  if verbose:
+    print(f"vocab: {old_size} -> {len(kept)} kept "
+          f"({len(used)} used in corpus, {len(always)} specials/bytes, "
+          f"{len(script_ids)} script-block [{','.join(scripts) or 'none'}], "
+          f"{len(top_ids)} lang-top [{keep_top_tokens or 'none'}])")
+
+  emb = mdl.get_input_embeddings()
+  index = torch.tensor(kept)
+  pad = emb.padding_idx
+  new_emb = torch.nn.Embedding(
+      len(kept), emb.embedding_dim,
+      padding_idx=old2new[pad] if pad is not None and pad in old2new else None)
+  with torch.no_grad():
+    new_emb.weight.copy_(emb.weight.data[index])
+  mdl.set_input_embeddings(new_emb)
+  mdl.config.vocab_size = len(kept)
+  remap_config_ids(mdl.config, old2new)
+
+  new_tokenizer = build_pruned_tokenizer(tokenizer, kept, old2new)
+
+  total = sum(p.numel() for p in mdl.parameters())
+  if verbose:
+    print(f"pruned model params: {total/1e6:.1f}M  (~{total/1e6:.0f}MB int8)")
+
+  mdl.save_pretrained(out)
+  new_tokenizer.save_pretrained(out)
+  if verbose:
+    print(f"wrote pruned model + tokenizer -> {out}")
+
+  # The vocabulary digest is the thing worth comparing: it is the part of the
+  # base model the data chooses, and it is what silently drifts when a corpus
+  # file, a library version or an argument changes.
+  pieces = [vocab[i][0] for i in kept]
+  fingerprint = {
+      "base_model": model,
+      "base_revision": revision or _resolve_revision(model),
+      "tokenizer_source": tok_src,
+      "tokenizer_revision": (tokenizer_revision or _resolve_revision(tok_src)
+                             if tok_src != model else None),
+      "base_vocab": old_size,
+      "corpus": [{"path": c, "sha256": _file_digest(c),
+                  "lines": sum(1 for _ in open(c, encoding="utf-8", errors="replace"))}
+                 for c in corpus],
+      "min_count": min_count,
+      "keep_scripts": keep_scripts or "",
+      "keep_top_tokens": keep_top_tokens or "",
+      "keep_top_words_file": ({"path": keep_top_words,
+                               "sha256": _file_digest(keep_top_words)}
+                              if keep_top_words else None),
+      "kept": len(kept),
+      "used_in_corpus": len(used),
+      "specials_and_bytes": len(always),
+      "script_block": len(script_ids),
+      "lang_top": len(top_ids),
+      "vocab_sha256": hashlib.sha256("\x00".join(pieces).encode()).hexdigest(),
+      "params": total,
+      "versions": {name: _pkg_version(name) for name in
+                   ("transformers", "tokenizers", "torch", "wordfreq")},
+  }
+  with open(os.path.join(out, "prune_fingerprint.json"), "w", encoding="utf-8") as fh:
+    json.dump(fingerprint, fh, indent=2, sort_keys=True)
+  return fingerprint
+
+
 def main():
   ap = argparse.ArgumentParser(
       description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -242,55 +446,33 @@ def main():
                        "(via wordfreq), e.g. 'en:8000,de:8000'. Keeps common language subwords "
                        "even if absent/rare in the corpus -> better generalization to unseen "
                        "forms and realistic OOV only on genuinely rare tokens.")
+  ap.add_argument("--keep-top-words", default=None,
+                  help="Read --keep-top-tokens' word lists from this frozen "
+                       "JSON (see --dump-top-words) instead of calling "
+                       "wordfreq. Lets the prune run where wordfreq is not "
+                       "installed, and pins which word list was used.")
+  ap.add_argument("--dump-top-words", default=None, metavar="PATH",
+                  help="Write --keep-top-tokens' word lists to PATH and exit.")
+  ap.add_argument("--tokenizer", default=None,
+                  help="Take the vocabulary from this model/dir instead of "
+                       "--model, for checkpoints whose own tokenizer cannot be "
+                       "converted here. Must index the same embedding table.")
+  ap.add_argument("--tokenizer-revision", default=None,
+                  help="Pin --tokenizer to a hub revision.")
+  ap.add_argument("--revision", default=None,
+                  help="Pin the source model to a hub revision (commit sha or tag). "
+                       "Recorded in the fingerprint either way.")
   args = ap.parse_args()
 
-  tokenizer = AutoTokenizer.from_pretrained(args.model)
-  model = AutoModel.from_pretrained(args.model)
-  if not tokenizer.is_fast:
-    raise SystemExit("This tool requires a fast tokenizer.")
+  if args.dump_top_words:
+    dump_top_words(args.keep_top_tokens, args.dump_top_words)
+    return
 
-  vocab = json.loads(tokenizer.backend_tokenizer.to_str())["model"]["vocab"]
-  old_size = len(vocab)
-
-  used = collect_used_ids(tokenizer, iter_texts(args.corpus), args.min_count)
-  # Always keep: special tokens, added tokens, and byte-fallback tokens.
-  always = set(tokenizer.all_special_ids)
-  always |= set(tokenizer.added_tokens_decoder.keys())
-  always |= {i for i, (piece, _score) in enumerate(vocab) if _BYTE_TOKEN.match(piece)}
-  # Force-keep whole target scripts (complete coverage, corpus-independent).
-  scripts = [s.strip() for s in (args.keep_scripts or "").split(",") if s.strip()]
-  script_ids = collect_script_ids(vocab, scripts)
-  # Fold in common language subwords (generalization), corpus-independent.
-  top_ids = collect_top_lang_ids(tokenizer, args.keep_top_tokens)
-  kept = sorted((used | always | script_ids | top_ids) & set(range(old_size)))
-  old2new = {old: new for new, old in enumerate(kept)}
-
-  print(f"vocab: {old_size} -> {len(kept)} kept "
-        f"({len(used)} used in corpus, {len(always)} specials/bytes, "
-        f"{len(script_ids)} script-block [{','.join(scripts) or 'none'}], "
-        f"{len(top_ids)} lang-top [{args.keep_top_tokens or 'none'}])")
-
-  # Slice the embedding rows and re-index the model.
-  emb = model.get_input_embeddings()
-  index = torch.tensor(kept)
-  pad = emb.padding_idx
-  new_emb = torch.nn.Embedding(
-      len(kept), emb.embedding_dim,
-      padding_idx=old2new[pad] if pad is not None and pad in old2new else None)
-  with torch.no_grad():
-    new_emb.weight.copy_(emb.weight.data[index])
-  model.set_input_embeddings(new_emb)
-  model.config.vocab_size = len(kept)
-  remap_config_ids(model.config, old2new)
-
-  new_tokenizer = build_pruned_tokenizer(tokenizer, kept, old2new)
-
-  total = sum(p.numel() for p in model.parameters())
-  print(f"pruned model params: {total/1e6:.1f}M  (~{total/1e6:.0f}MB int8)")
-
-  model.save_pretrained(args.out)
-  new_tokenizer.save_pretrained(args.out)
-  print(f"wrote pruned model + tokenizer -> {args.out}")
+  prune(model=args.model, corpus=args.corpus, out=args.out,
+        min_count=args.min_count, keep_scripts=args.keep_scripts,
+        keep_top_tokens=args.keep_top_tokens, revision=args.revision,
+        tokenizer=args.tokenizer, tokenizer_revision=args.tokenizer_revision,
+        keep_top_words=args.keep_top_words)
 
 
 if __name__ == "__main__":

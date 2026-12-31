@@ -22,7 +22,7 @@ ML_DRIVER=/Users/mozilla/Documents/GitHub/ml_driver
 # build_dataset_ff.py imports form_autofill_accuracy (examples/) and ml_driver (src/).
 export PYTHONPATH="$ML_DRIVER/examples:$ML_DRIVER/src${PYTHONPATH:+:$PYTHONPATH}"
 PY=$ML_DRIVER/.venv/bin/python
-MANIFEST="datasets/v4_window3/split/validation_files.txt"
+MANIFEST="dataset-manifests/v4_window3/split/validation_files.txt"
 [ -f "$MANIFEST" ] || { echo "MISSING manifest $MANIFEST"; exit 1; }
 
 echo "### [1/3] train pool: data/training + data/generated + data/common_crawl (merged 2026)"

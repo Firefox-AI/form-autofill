@@ -85,3 +85,6 @@ data_tools/*.ffgen.txt
 /data/common_crawl_2026_manifest.jsonl
 /processed_datasets/
 /data_tools/data/
+
+# Minimal working dir built by prepare_run.py for Metaflow submission
+/.runstage/

@@ -32,8 +32,12 @@ schema for every pool, with the provenance of each pool recorded alongside.
 
 'qa' is an original hand-curated dataset.
 
-Tags track the model releases: `v1.0.0` here is the corpus that produced
-`v1.0.0` there.
+Tags mark the corpus state at each model release: `v1.0.0` here is the corpus
+as it stood when `v1.0.0` shipped there. It does **not** regenerate that
+model's training file — the corpus layer was built after the release, and
+applying `recipes/world-ja2.yaml` to the `v1.0.0` tag yields 98,912 rows
+against the 103,638 the model trained on. The exact row files are kept
+separately as check artifacts.
 
 ## Schema
 

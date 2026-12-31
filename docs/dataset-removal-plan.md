@@ -26,7 +26,7 @@ gitignored directory locally and in the private HF dataset
 | `data/generated/` | 33 MB | 3,488 | `generated` | 3,486 in corpus, 2 manifests |
 | `data/non_address/` | 4 MB | 400 | `non_address` | 379 in corpus, 21 zero-field |
 | `data/common_crawl_2026_manifest.jsonl` | 1.9 MB | 1 | — | provenance, keep |
-| `datasets/v1_base … v5_iaor/` | 118 MB | 28 | — | historical `.txt` splits |
+| `dataset-manifests/v1_base … v5_iaor/` | 118 MB | 28 | — | historical `.txt` splits |
 
 Already gitignored and therefore not a concern: `/training-*.txt`,
 `/testing-*.txt`, `/validation-*.txt` (51 files, 292 MB at root),
@@ -61,7 +61,7 @@ local-data/                 # one .gitignore entry covers all of it
   raw/
     training/  testing/  common_crawl/  generated/  non_address/
   mined/                    # the existing data/cc_*_2026 trees
-  runs/                     # training-*.txt, testing-*.txt, datasets/vN splits
+  runs/                     # training-*.txt, testing-*.txt, datasets/vN row files
 corpus/data/                # parquet shards, already gitignored (pull from HF)
 ```
 
@@ -76,7 +76,7 @@ rebuild or needed as a regression reference:
 
 - `training-world-ja2.txt` + `testing-world-ja2.txt` — v1.0.0, the shipped model
 - `training-weakmulti3hint.txt` — v0.3.4, the comparison baseline
-- `datasets/v1_base/` — the original split, for historical reference
+- `dataset-manifests/v1_base/` — the original split, for historical reference
 
 The other ~48 root `.txt` files are ablation runs; drop them.
 
